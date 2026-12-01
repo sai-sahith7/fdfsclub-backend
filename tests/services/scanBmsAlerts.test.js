@@ -31,7 +31,7 @@ const { BmsBlockedError } = jest.requireActual("../../clients/bmsClient");
 const { clearCache } = require("../../services/bmsShowtimes");
 const scanAlerts = require("../../services/scanAlerts");
 const scanBmsAlerts = require("../../services/scanBmsAlerts");
-const { selectWithinBudget, resetScanState } = require("../../services/scanBmsAlerts");
+const { resetScanState } = require("../../services/scanBmsAlerts");
 
 beforeAll(async () => await setupTestDB());
 afterEach(async () => {
@@ -198,26 +198,91 @@ describe("BookMyShow scan (every 10 min)", () => {
   });
 });
 
-describe("selectWithinBudget", () => {
-  const city = { bms_region: { code: "HYD" } };
-  const item = (key, tier, date = "2026-10-01") => ({ key, tier, date, city, venue: { bms_venue_code: key }, alerts: [{}] });
-
-  test("picked theatres get most of the budget but 'any theatre' work is never starved", () => {
-    const items = [item("P1", 0), item("P2", 0), item("P3", 0), item("P4", 0), item("A1", 1), item("A2", 1)];
-    const { selected, deferred } = selectWithinBudget(items, 4);
-    expect(selected.map((i) => i.key)).toEqual(["P1", "P2", "P3", "A1"]);
-    expect(deferred).toBe(2);
+describe("BookMyShow pacing", () => {
+  const WINDOW = 9 * 60 * 1000;
+  const pacedClient = (intervalMs) => ({
+    getVenueShowtimes: bmsClient.getVenueShowtimes,
+    isPaused: () => false,
+    usage: () => ({ sentToday: 0, dailyCap: 5000 }),
+    interval: () => intervalMs,
   });
 
-  test("unused budget spills over to the other tier", () => {
-    const items = [item("P1", 0), item("P2", 0), item("P3", 0), item("A1", 1)];
-    expect(selectWithinBudget(items, 4).selected.map((i) => i.key)).toEqual(["P1", "P2", "P3", "A1"]);
-    const onlyPicked = [item("P1", 0), item("P2", 0), item("P3", 0)];
-    expect(selectWithinBudget(onlyPicked, 3).selected).toHaveLength(3);
+  async function seedTheatres(codes) {
+    await seed();
+    for (const code of codes) {
+      await Venue.create({ _id: bmsVenueId(code), name: code, city_name: "Hyderabad", cinema_id: `bms:${code}`, source: "bookmyshow", bms_venue_code: code });
+    }
+  }
+
+  test("each cycle only asks for as many theatres as fit in its window at the current spacing", async () => {
+    await seedTheatres(["AAAA", "BBBB", "CCCC", "DDDD"]);
+    bmsClient.getVenueShowtimes.mockResolvedValue(bmsShowtimes("Nothing Here"));
+
+    const result = await scanBmsAlerts({ client: pacedClient(180_000), budget: 40, windowMs: WINDOW });
+    expect(result.requests).toBe(3);
+    expect(result.checked).toBe(3);
+    expect(result.deferred).toBe(2);
   });
 
-  test("nearest dates go first", () => {
-    const items = [item("LATE", 0, "2026-10-05"), item("SOON", 0, "2026-10-01")];
-    expect(selectWithinBudget(items, 1).selected[0].key).toBe("SOON");
+  test("the configured budget still caps a cycle when spacing would allow more", async () => {
+    await seedTheatres(["AAAA", "BBBB", "CCCC", "DDDD"]);
+    bmsClient.getVenueShowtimes.mockResolvedValue(bmsShowtimes("Nothing Here"));
+    expect((await scanBmsAlerts({ client: pacedClient(1000), budget: 2, windowMs: WINDOW })).requests).toBe(2);
+  });
+
+  test("a slow cycle stops before it would run into the next one", async () => {
+    await seedTheatres(["AAAA", "BBBB", "CCCC", "DDDD"]);
+    let elapsed = 0;
+    bmsClient.getVenueShowtimes.mockImplementation(async () => {
+      elapsed += 5 * 60 * 1000;
+      return bmsShowtimes("Nothing Here");
+    });
+
+    const result = await scanBmsAlerts({ client: pacedClient(60_000), budget: 40, clock: () => elapsed, windowMs: WINDOW });
+    expect(bmsClient.getVenueShowtimes).toHaveBeenCalledTimes(2);
+    expect(result.stoppedBy).toBe("cycle time limit");
+    expect(result.checked).toBe(2);
+    expect(result.deferred).toBe(3);
+  });
+
+  test("theatres cut off by the time limit go first next cycle", async () => {
+    await seedTheatres(["AAAA", "BBBB", "CCCC", "DDDD"]);
+    let elapsed = 0;
+    bmsClient.getVenueShowtimes.mockImplementation(async () => {
+      elapsed += 5 * 60 * 1000;
+      return bmsShowtimes("Nothing Here");
+    });
+    await scanBmsAlerts({ client: pacedClient(60_000), budget: 40, clock: () => elapsed, windowMs: WINDOW });
+    const first = bmsClient.getVenueShowtimes.mock.calls.map(([code]) => code);
+
+    clearCache();
+    bmsClient.getVenueShowtimes.mockClear();
+    bmsClient.getVenueShowtimes.mockResolvedValue(bmsShowtimes("Nothing Here"));
+    await scanBmsAlerts({ client: pacedClient(60_000), budget: 3, windowMs: WINDOW });
+    const second = bmsClient.getVenueShowtimes.mock.calls.map(([code]) => code);
+    expect(second.some((code) => first.includes(code))).toBe(false);
+  });
+
+  test("requests queued by other jobs count against the cycle window", async () => {
+    await seed();
+    const busy = { ...pacedClient(60_000), pending: () => 9 };
+    const result = await scanBmsAlerts({ client: busy, budget: 40, windowMs: WINDOW });
+    expect(result).toMatchObject({ requests: 0, stoppedBy: "cycle time limit" });
+    expect(bmsClient.getVenueShowtimes).not.toHaveBeenCalled();
+  });
+
+  test("a match is still sent when the cycle is cut short", async () => {
+    const alert = await seed();
+    await Venue.create({ _id: bmsVenueId("ABCD"), name: "Second", city_name: "Hyderabad", cinema_id: "bms:ABCD", source: "bookmyshow", bms_venue_code: "ABCD" });
+    await Alert.create({ ...alert.toObject(), _id: undefined, movie: { id: 999, name: "Another Film" } });
+    let elapsed = 0;
+    bmsClient.getVenueShowtimes.mockImplementation(async () => {
+      elapsed += 9 * 60 * 1000;
+      return bmsShowtimes();
+    });
+    const result = await scanBmsAlerts({ client: pacedClient(60_000), budget: 40, clock: () => elapsed, windowMs: WINDOW });
+    expect(result.stoppedBy).toBe("cycle time limit");
+    expect(result.matches).toBeGreaterThan(0);
+    expect(await AlertNotification.countDocuments({ alert_id: alert._id })).toBeGreaterThan(0);
   });
 });

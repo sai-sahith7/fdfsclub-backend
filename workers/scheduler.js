@@ -7,6 +7,7 @@ const syncVenues = require("../services/syncVenues");
 const syncBmsVenues = require("../services/bmsVenues");
 const scanAlerts = require("../services/scanAlerts");
 const scanBmsAlerts = require("../services/scanBmsAlerts");
+const { BMS_SCAN_MINUTES } = require("../services/scanBmsAlerts");
 const retryNotifications = require("../services/retryNotifications");
 const cleanupTelegramConnections = require("../services/cleanupTelegramConnections");
 const { processDistrictSyncRequests, processBmsSyncRequests } = require("../services/citySyncRequests");
@@ -68,7 +69,7 @@ function startScheduler({ role } = {}) {
   }
   if (bookmyshow) {
     schedule("SyncBmsVenues", "0 5 * * 0", syncBmsVenues);
-    schedule("ScanBmsAlerts", "3,13,23,33,43,53 * * * *", scanBmsAlerts);
+    schedule("ScanBmsAlerts", `${BMS_SCAN_MINUTES.join(",")} * * * *`, () => scanBmsAlerts());
     schedule("BmsVenueRequests", "8,23,38,53 * * * *", processBmsSyncRequests);
   }
   return workerRole;

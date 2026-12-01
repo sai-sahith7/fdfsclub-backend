@@ -24,10 +24,24 @@ test("every job has a cron expression node-cron accepts", () => {
   Object.values(expressions).forEach((expression) => expect(validate(expression)).toBe(true));
 });
 
-test("ScanBmsAlerts runs at :03, :13, … :53, never on a District minute", () => {
+test("ScanBmsAlerts runs every 4-6 min, never on a District minute", () => {
   const minutes = minutesOf("ScanBmsAlerts");
-  expect(minutes).toEqual([3, 13, 23, 33, 43, 53]);
+  expect(minutes).toEqual([3, 9, 13, 19, 23, 29, 33, 39, 43, 49, 53, 59]);
   expect(minutes.every((minute) => minute % 2 === 1)).toBe(true);
+  const gaps = minutes.map((minute, i) => ((minutes[(i + 1) % minutes.length] - minute + 60) % 60));
+  expect(Math.min(...gaps)).toBeGreaterThanOrEqual(4);
+  expect(Math.max(...gaps)).toBeLessThanOrEqual(6);
+});
+
+test("each BookMyShow cycle ends 30 s before the next one is due", () => {
+  const { cycleWindowMs } = require("../../services/scanBmsAlerts");
+  const ist = (h, m, s = 0) => new Date(Date.UTC(2026, 11, 2, h, m, s) - 5.5 * 3600 * 1000);
+  expect(cycleWindowMs(ist(10, 3))).toBe(6 * 60000 - 30000);
+  expect(cycleWindowMs(ist(10, 9))).toBe(4 * 60000 - 30000);
+  expect(cycleWindowMs(ist(10, 9, 20))).toBe(4 * 60000 - 50000);
+  expect(cycleWindowMs(ist(10, 59))).toBe(4 * 60000 - 30000);
+  expect(cycleWindowMs(ist(10, 0))).toBe(3 * 60000 - 30000);
+  expect(cycleWindowMs(ist(10, 2, 50))).toBe(60000);
 });
 
 test("BmsVenueRequests runs at :08, :23, :38 and :53", () => {

@@ -9,8 +9,10 @@ const envInt = (name, fallback) => {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 
-const MIN_INTERVAL_MS = envInt("BMS_MIN_INTERVAL_MS", 3000);
+const MIN_INTERVAL_MS = envInt("BMS_MIN_INTERVAL_MS", 20000);
 const JITTER_MS = 1000;
+const MAX_SLOWDOWN = 4;
+const RECOVERY_REQUESTS = 60;
 const TIMEOUT_MS = 20000;
 const BLOCK_COOLDOWN_MIN_MS = 2 * 60 * 1000;
 const BLOCK_COOLDOWN_MAX_MS = 30 * 60 * 1000;
@@ -101,14 +103,19 @@ class BmsClient {
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     now = () => Date.now(),
     dailyCap = DAILY_REQUEST_CAP,
+    minInterval = MIN_INTERVAL_MS,
   } = {}) {
     this._http = http;
     this._dailyCap = dailyCap;
+    this._minInterval = minInterval;
+    this._slowdown = 1;
+    this._cleanStreak = 0;
     this._day = null;
     this._sentToday = 0;
     this._sleep = sleep;
     this._now = now;
     this._queue = Promise.resolve();
+    this._pending = 0;
     this._lastRequestAt = 0;
     this._pausedUntil = 0;
     this._denials = 0;
@@ -125,9 +132,14 @@ class BmsClient {
   }
 
   _request(path, options = {}) {
-    const task = this._queue.then(() => this._send(path, options));
+    this._pending++;
+    const task = this._queue.then(() => this._send(path, options)).finally(() => this._pending--);
     this._queue = task.catch(() => {});
     return task;
+  }
+
+  pending() {
+    return this._pending;
   }
 
   async _send(path, { headers = {}, robots = true, page = false, optional = false } = {}) {
@@ -137,7 +149,7 @@ class BmsClient {
     if (robots) await this._checkRobots(path);
     this._spend();
 
-    const wait = this._lastRequestAt + MIN_INTERVAL_MS + Math.random() * JITTER_MS - this._now();
+    const wait = this._lastRequestAt + this.interval() + Math.random() * JITTER_MS - this._now();
     if (wait > 0) await this._sleep(wait);
     this._lastRequestAt = this._now();
 
@@ -161,10 +173,19 @@ class BmsClient {
     if (response.status === 429) {
       const retryAfter = Number(response.headers.get("retry-after")) * 1000;
       this._pausedUntil = this._now() + Math.max(RATE_LIMIT_COOLDOWN_MS, retryAfter || 0);
-      logger.warn(TAG, "Rate limited (HTTP 429), pausing BookMyShow");
+      this._slowdown = Math.min(this._slowdown * 2, MAX_SLOWDOWN);
+      this._cleanStreak = 0;
+      logger.warn(
+        TAG,
+        `Rate limited (HTTP 429), pausing BookMyShow until ${new Date(this._pausedUntil).toISOString()}; ` +
+          `requests will then be ${Math.round(this.interval() / 1000)} s apart`
+      );
       throw new BmsBlockedError("BookMyShow rate limited the client");
     }
-    if (response.status < 400) this._denials = 0;
+    if (response.status < 400) {
+      this._denials = 0;
+      this._recover();
+    }
     return { status: response.status, headers: response.headers, body };
   }
 
@@ -179,6 +200,19 @@ class BmsClient {
       throw new BmsBudgetError(`BookMyShow daily budget of ${this._dailyCap} requests is spent`);
     }
     this._sentToday++;
+  }
+
+  _recover() {
+    if (this._slowdown === 1) return;
+    this._cleanStreak++;
+    if (this._cleanStreak < RECOVERY_REQUESTS) return;
+    this._slowdown /= 2;
+    this._cleanStreak = 0;
+    logger.info(TAG, `No rate limits for ${RECOVERY_REQUESTS} requests, requests now ${Math.round(this.interval() / 1000)} s apart`);
+  }
+
+  interval() {
+    return this._minInterval * this._slowdown;
   }
 
   usage() {
@@ -238,10 +272,11 @@ class BmsClient {
     return this._regions.list;
   }
 
-  async getCityMovies(regionSlug, regionCode) {
+  async getCityMovies(regionSlug, regionCode, { upcoming = false } = {}) {
     const bmsId = this._visitorId();
     const query = new URLSearchParams({ embedded: "true", scrollId: crypto.randomUUID(), pageId: "1" });
-    const payload = await this._json(`/api/explore/v1/discover/movies-${encodeURIComponent(regionSlug)}?${query}`, {
+    const list = upcoming ? "upcoming-movies" : "movies";
+    const payload = await this._json(`/api/explore/v1/discover/${list}-${encodeURIComponent(regionSlug)}?${query}`, {
       "x-app-code": "WEB", "x-platform": "WEB", "x-platform-code": "DESKTOP-WEB",
       "x-region-code": regionCode, "x-region-slug": regionSlug, "x-bms-id": bmsId, cookie: `bmsId=${bmsId}`,
     });
@@ -249,7 +284,11 @@ class BmsClient {
     for (const card of walk(payload.listings || [])) {
       const match = String(card.ctaUrl || "").match(/\/movies\/[a-z0-9-]+\/([a-z0-9-]+)\/(ET\d+)/);
       if (!match) continue;
-      movies.set(match[2], { eventCode: match[2], eventGroupCode: card.id || null, slug: match[1] });
+      const lines = Array.isArray(card.text) ? card.text : [];
+      const title = lines.find((line) => /title/i.test(line?.styleId || ""))?.components?.[0]?.text || card.image?.altText || null;
+      const known = movies.get(match[2]);
+      if (known?.title) continue;
+      movies.set(match[2], { eventCode: match[2], eventGroupCode: card.id || known?.eventGroupCode || null, slug: match[1], title });
     }
     return [...movies.values()];
   }
@@ -267,6 +306,16 @@ class BmsClient {
       if (node.type === "venue-card" && info?.venueCode) venues.set(info.venueCode, { code: info.venueCode, name: info.venueName || info.venueCode });
     }
     return [...venues.values()];
+  }
+
+  async getEventShowtimes(eventCode, regionCode, dateCode) {
+    const query = new URLSearchParams({
+      eventCode, dateCode, regionCode, isDesktop: "true", xLocationShared: "false", memberId: "", lsId: "", subCode: "",
+    });
+    const payload = await this._json(`/api/movies-data/v4/showtimes-by-event/primary-dynamic?${query}`, {
+      "x-app-code": "WEB", "x-region-code": regionCode,
+    });
+    return parseEventShowtimes(payload, dateCode);
   }
 
   async getVenueShowtimes(venueCode, regionCode, dateCode) {
@@ -303,6 +352,63 @@ class BmsClient {
     }
     return { venue, events };
   }
+}
+
+const DATE_CODE = /^\d{8}$/;
+
+function parseEventShowtimes(payload, requestedDate = null) {
+  const data = payload?.data;
+  if (!data || typeof data !== "object") return null;
+  const errorCode = payload?.metadata?.error?.errorCode;
+  const widgets = data.showtimeWidgets;
+  if (!widgets && errorCode && /no shows/i.test(String(payload.metadata.error.message || ""))) {
+    return { noShows: true, date: null, dates: [], venues: [], variants: [], title: null };
+  }
+  if (!Array.isArray(widgets)) return null;
+
+  const dates = [];
+  for (const node of walk(data.topStickyWidgets || [])) {
+    if (node.type !== "vertical-text-list" || !DATE_CODE.test(String(node.id || ""))) continue;
+    const style = String(node.styleId || "");
+    if (!/date/i.test(style)) continue;
+    dates.push({ code: String(node.id), open: !/disabled/i.test(style), selected: /selected/i.test(style) });
+  }
+  dates.sort((a, b) => a.code.localeCompare(b.code));
+
+  const venues = new Map();
+  const showDates = new Set();
+  for (const node of walk(widgets)) {
+    if (node.type !== "venue-card" || !node.additionalData?.venueCode) continue;
+    for (const show of node.showtimes || []) {
+      const showDate = String(show?.additionalData?.showDateCode || "");
+      if (!DATE_CODE.test(showDate)) continue;
+      showDates.add(showDate);
+      if (!venues.has(showDate)) venues.set(showDate, new Set());
+      venues.get(showDate).add(String(node.additionalData.venueCode));
+    }
+  }
+
+  const selected = dates.find((day) => day.selected)?.code || (showDates.size === 1 ? [...showDates][0] : null);
+  if (!selected || !venues.has(selected)) return null;
+
+  const variants = new Map();
+  for (const node of walk(data)) {
+    if (node.type !== "chip-list" || !Array.isArray(node.data)) continue;
+    for (const chip of node.data) {
+      const code = chip?.cta?.type === "formatSelector" ? chip.cta.additionalData?.eventCode : null;
+      if (code && /^ET\d+$/.test(code)) variants.set(code, { eventCode: code, language: node.text || null, format: chip.title || null });
+    }
+  }
+
+  return {
+    noShows: false,
+    date: selected,
+    requestedDate,
+    dates: dates.map(({ code, open }) => ({ code, open })),
+    venues: selected ? [...(venues.get(selected) || [])] : [],
+    variants: [...variants.values()],
+    title: data.header?.title?.text || null,
+  };
 }
 
 function toDistrictSessions(event, { cinemaId, bookingUrl }) {
@@ -348,8 +454,11 @@ module.exports.BmsBlockedError = BmsBlockedError;
 module.exports.BmsBudgetError = BmsBudgetError;
 module.exports.MIN_INTERVAL_MS = MIN_INTERVAL_MS;
 module.exports.JITTER_MS = JITTER_MS;
+module.exports.MAX_SLOWDOWN = MAX_SLOWDOWN;
+module.exports.RECOVERY_REQUESTS = RECOVERY_REQUESTS;
 module.exports.DAILY_REQUEST_CAP = DAILY_REQUEST_CAP;
 module.exports.parseRobots = parseRobots;
 module.exports.istToUtc = istToUtc;
 module.exports.toDistrictSessions = toDistrictSessions;
+module.exports.parseEventShowtimes = parseEventShowtimes;
 module.exports.STATUS_COLOR = STATUS_COLOR;

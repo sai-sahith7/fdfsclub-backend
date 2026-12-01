@@ -2,7 +2,7 @@ const bmsClient = require("../clients/bmsClient");
 const { toDistrictSessions } = require("../clients/bmsClient");
 const { slugify } = require("../utils/districtLink");
 
-const CACHE_TTL_MS = 8 * 60 * 1000;
+const CACHE_TTL_MS = 3 * 60 * 1000;
 
 const cache = new Map();
 

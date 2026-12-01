@@ -1,4 +1,9 @@
-const { BmsClient, BmsBlockedError, BmsBudgetError, parseRobots, istToUtc, toDistrictSessions } = require("../../clients/bmsClient");
+const {
+  BmsClient, BmsBlockedError, BmsBudgetError, parseRobots, istToUtc, toDistrictSessions,
+  MIN_INTERVAL_MS, JITTER_MS, MAX_SLOWDOWN, RECOVERY_REQUESTS, parseEventShowtimes,
+} = require("../../clients/bmsClient");
+
+const fixture = (name) => require(`../fixtures/bms/${name}.json`);
 
 function fakeHttp(routes) {
   const calls = [];
@@ -106,12 +111,87 @@ describe("BmsClient", () => {
     await expect(client.getVenueShowtimes("PRHN", "HYD", "20260927")).resolves.toBeTruthy();
   });
 
-  test("spaces requests at least 3 s apart", async () => {
+  test("spaces requests evenly, about 20 s apart by default", async () => {
+    expect(MIN_INTERVAL_MS).toBe(20000);
     const { client, sleeps } = clientWith([["/api/v3/mobile/showtimes/byvenue", 200, BYVENUE]]);
     await client.getVenueShowtimes("PRHN", "HYD", "20260927");
     await client.getVenueShowtimes("PRHN", "HYD", "20260927");
     expect(sleeps.length).toBeGreaterThanOrEqual(2);
-    for (const ms of sleeps) expect(ms).toBeGreaterThanOrEqual(3000);
+    for (const ms of sleeps) {
+      expect(ms).toBeGreaterThanOrEqual(MIN_INTERVAL_MS);
+      expect(ms).toBeLessThanOrEqual(MIN_INTERVAL_MS + JITTER_MS);
+    }
+  });
+
+  test("a 429 doubles the spacing up to 4x, and a clean run of requests eases it back", async () => {
+    let status = 429;
+    const http = fakeHttp([["/robots.txt", 200, ""]]);
+    const fetch = http.fetch;
+    http.fetch = async (url, options) => {
+      const response = await fetch(url, options);
+      if (!url.includes("byvenue")) return response;
+      const headers = { get: (name) => (name.toLowerCase() === "retry-after" && status === 429 ? "3600" : null) };
+      return { ...response, status, headers, text: async () => (status === 200 ? JSON.stringify(BYVENUE) : "{}") };
+    };
+    let clock = 1_000_000;
+    const sleeps = [];
+    const client = new BmsClient({ http, now: () => clock, sleep: async (ms) => { sleeps.push(ms); clock += ms; } });
+    const scan = () => client.getVenueShowtimes("PRHN", "HYD", "20260927");
+
+    expect(client.interval()).toBe(MIN_INTERVAL_MS);
+    for (const expected of [2, 4, 4]) {
+      await expect(scan()).rejects.toThrow(/rate limited/);
+      expect(client._pausedUntil - clock).toBeCloseTo(3600 * 1000, 0);
+      expect(client.interval()).toBe(MIN_INTERVAL_MS * expected);
+      clock = client._pausedUntil;
+    }
+    expect(MAX_SLOWDOWN).toBe(4);
+
+    status = 200;
+    sleeps.length = 0;
+    await scan();
+    await scan();
+    expect(sleeps[sleeps.length - 1]).toBeGreaterThanOrEqual(MIN_INTERVAL_MS * 4);
+
+    for (let i = 2; i < RECOVERY_REQUESTS; i++) await scan();
+    expect(client.interval()).toBe(MIN_INTERVAL_MS * 2);
+    for (let i = 0; i < RECOVERY_REQUESTS; i++) await scan();
+    expect(client.interval()).toBe(MIN_INTERVAL_MS);
+    for (let i = 0; i < RECOVERY_REQUESTS; i++) await scan();
+    expect(client.interval()).toBe(MIN_INTERVAL_MS);
+  });
+
+  test("a 429 part way through recovery starts the clean run over", async () => {
+    let status = 429;
+    const http = fakeHttp([["/robots.txt", 200, ""]]);
+    const fetch = http.fetch;
+    http.fetch = async (url, options) => {
+      const response = await fetch(url, options);
+      return url.includes("byvenue") ? { ...response, status, text: async () => (status === 200 ? JSON.stringify(BYVENUE) : "{}") } : response;
+    };
+    let clock = 1_000_000;
+    const client = new BmsClient({ http, now: () => clock, sleep: async (ms) => { clock += ms; } });
+    const scan = () => client.getVenueShowtimes("PRHN", "HYD", "20260927");
+
+    await expect(scan()).rejects.toThrow(/rate limited/);
+    clock = client._pausedUntil;
+    status = 200;
+    for (let i = 0; i < RECOVERY_REQUESTS - 1; i++) await scan();
+    status = 429;
+    await expect(scan()).rejects.toThrow(/rate limited/);
+    clock = client._pausedUntil;
+    status = 200;
+    for (let i = 0; i < RECOVERY_REQUESTS - 1; i++) await scan();
+    expect(client.interval()).toBe(MIN_INTERVAL_MS * 4);
+    await scan();
+    expect(client.interval()).toBe(MIN_INTERVAL_MS * 2);
+  });
+
+  test("spacing can be set per client", async () => {
+    const { client, sleeps } = clientWith([["/api/v3/mobile/showtimes/byvenue", 200, BYVENUE]], { minInterval: 5000 });
+    await client.getVenueShowtimes("PRHN", "HYD", "20260927");
+    expect(client.interval()).toBe(5000);
+    for (const ms of sleeps) expect(ms).toBeLessThanOrEqual(5000 + JITTER_MS);
   });
 
   test("city movies use the client's own visitor id and JSON headers, without a page load", async () => {
@@ -197,5 +277,119 @@ describe("BmsClient", () => {
       screenFormat: "2D", language: "Telugu", statusColor: "Y", available: null, bookingUrl: "https://bms/x",
     });
     expect(session.areas).toEqual([{ label: "EXECUTIVE", code: "0002", available: null, total: null, price: 390, statusColor: "Y" }]);
+  });
+});
+
+describe("showtimes by movie (real BookMyShow responses)", () => {
+  test("an open date lists every theatre with a show that day and the date strip", () => {
+    const parsed = parseEventShowtimes(fixture("by-event-single-variant-open"), "20261202");
+    expect(parsed.noShows).toBe(false);
+    expect(parsed.date).toBe("20261202");
+    expect(parsed.title).toBe("You Can See Everything");
+    expect(parsed.venues).toEqual(expect.arrayContaining(["PVUM", "PIIC", "AMBH"]));
+    expect(parsed.venues).toHaveLength(11);
+    expect(parsed.dates.map((day) => `${day.code.slice(6)}${day.open ? "o" : "x"}`)).toEqual(["02o", "03o", "04x", "05x", "06x", "07x", "08x"]);
+    expect(parsed.variants).toEqual([]);
+  });
+
+  test("a date before the first show comes back as the earliest open date, with every open variant", () => {
+    const parsed = parseEventShowtimes(fixture("by-event-multi-variant-substituted-date"), "20261202");
+    expect(parsed.requestedDate).toBe("20261202");
+    expect(parsed.date).toBe("20261217");
+    expect(parsed.venues.sort()).toEqual(["AACN", "APNS", "PRHN"]);
+    expect(parsed.dates.filter((day) => day.open).map((day) => day.code)).toEqual(["20261217", "20261218", "20261219", "20261220"]);
+    expect(parsed.variants.map((variant) => variant.eventCode).sort()).toEqual(
+      ["ET00439706", "ET00526287", "ET00526306", "ET00526320", "ET00526323", "ET00526371", "ET00526396"]
+    );
+    expect(parsed.variants.find((variant) => variant.eventCode === "ET00526371")).toMatchObject({ language: "Telugu" });
+  });
+
+  test("each language variant has its own theatres", () => {
+    const parsed = parseEventShowtimes(fixture("by-event-telugu-variant"), "20261218");
+    expect(parsed.date).toBe("20261218");
+    expect(parsed.venues.sort()).toEqual(["ALUC", "CVMU"]);
+  });
+
+  test("no shows in the region is a definite answer", () => {
+    expect(parseEventShowtimes(fixture("by-event-no-shows"), "20261203")).toMatchObject({ noShows: true, venues: [], dates: [] });
+  });
+
+  test("anything unrecognisable is null, never 'no shows'", () => {
+    expect(parseEventShowtimes(null)).toBeNull();
+    expect(parseEventShowtimes({})).toBeNull();
+    expect(parseEventShowtimes({ data: {} })).toBeNull();
+    expect(parseEventShowtimes({ data: { showtimeWidgets: [] } })).toBeNull();
+    expect(parseEventShowtimes({ data: {}, metadata: { error: { errorCode: "x", message: "Something went wrong" } } })).toBeNull();
+    expect(parseEventShowtimes({ data: { showtimeWidgets: "x" } })).toBeNull();
+  });
+
+  test("an open date with no theatres in the answer is null, so theatres are never skipped on a changed layout", () => {
+    const strip = [{ type: "vertical-text-list", id: "20261205", styleId: "date-selected" }];
+    expect(parseEventShowtimes({ data: { topStickyWidgets: strip, showtimeWidgets: [{ type: "renamed-card", additionalData: { venueCode: "AAA" } }] } })).toBeNull();
+    expect(parseEventShowtimes({ data: { topStickyWidgets: [{ type: "vertical-text-list", id: "20261205", styleId: "date-default" }], showtimeWidgets: [] } })).toBeNull();
+  });
+
+  test("shows on other dates are not counted for the returned date", () => {
+    const payload = {
+      data: {
+        topStickyWidgets: [{ type: "vertical-text-list", id: "20261205", styleId: "date-selected" }],
+        showtimeWidgets: [
+          { type: "venue-card", additionalData: { venueCode: "AAA" }, showtimes: [{ additionalData: { showDateCode: "20261205" } }] },
+          { type: "venue-card", additionalData: { venueCode: "BBB" }, showtimes: [{ additionalData: { showDateCode: "20261206" } }] },
+          { type: "venue-card", additionalData: { venueCode: "CCC" }, showtimes: [] },
+        ],
+      },
+    };
+    expect(parseEventShowtimes(payload, "20261205").venues).toEqual(["AAA"]);
+  });
+
+  test("getEventShowtimes asks the by-movie endpoint for the region and date", async () => {
+    const { client, http } = clientWith([["/api/movies-data/v4/showtimes-by-event/primary-dynamic", 200, fixture("by-event-telugu-variant")]]);
+    const parsed = await client.getEventShowtimes("ET00526371", "HYD", "20261218");
+    const call = http.calls.find((entry) => entry.url.includes("showtimes-by-event"));
+    expect(call.url).toContain("eventCode=ET00526371");
+    expect(call.url).toContain("regionCode=HYD");
+    expect(call.url).toContain("dateCode=20261218");
+    expect(call.options.headers["x-region-code"]).toBe("HYD");
+    expect(parsed.venues.sort()).toEqual(["ALUC", "CVMU"]);
+  });
+
+  test("city movie lists carry titles, and the upcoming list has its own path", async () => {
+    const { client, http } = clientWith([
+      ["/api/explore/v1/discover/movies-hyderabad", 200, fixture("city-movies")],
+      ["/api/explore/v1/discover/upcoming-movies-hyderabad", 200, fixture("city-movies")],
+    ]);
+    const movies = await client.getCityMovies("hyderabad", "HYD");
+    expect(movies.find((movie) => movie.eventCode === "ET00526232")).toEqual({ eventCode: "ET00526232", eventGroupCode: "EG00524004", slug: "you-can-see-everything", title: "You Can See Everything" });
+    expect(movies.every((movie) => movie.title)).toBe(true);
+    expect(movies).toHaveLength(4);
+    await client.getCityMovies("hyderabad", "HYD", { upcoming: true });
+    expect(http.calls.some((entry) => entry.url.includes("/discover/upcoming-movies-hyderabad?"))).toBe(true);
+  });
+
+  test("cards with plain-text labels or no title never break the list or erase a known title", async () => {
+    const listings = [{
+      cards: [
+        { id: "EG1", ctaUrl: "https://in.bookmyshow.com/movies/hyderabad/big-film/ET0001", text: [{ styleId: "card-title-01", components: [{ text: "Big Film" }] }] },
+        { id: "EG1", ctaUrl: "https://in.bookmyshow.com/movies/hyderabad/big-film/ET0001", text: "Book now" },
+        { ctaUrl: "https://in.bookmyshow.com/movies/hyderabad/new-film/ET0002", text: "Coming soon", image: { altText: "New Film" } },
+      ],
+    }];
+    const { client } = clientWith([["/api/explore/v1/discover/movies-hyderabad", 200, { listings }]]);
+    const movies = await client.getCityMovies("hyderabad", "HYD");
+    expect(movies.sort((a, b) => a.eventCode.localeCompare(b.eventCode))).toEqual([
+      { eventCode: "ET0001", eventGroupCode: "EG1", slug: "big-film", title: "Big Film" },
+      { eventCode: "ET0002", eventGroupCode: null, slug: "new-film", title: "New Film" },
+    ]);
+  });
+
+  test("pending counts requests waiting in the queue", async () => {
+    const { client } = clientWith([["/api/v3/mobile/showtimes/byvenue", 200, BYVENUE]]);
+    expect(client.pending()).toBe(0);
+    const first = client.getVenueShowtimes("PRHN", "HYD", "20260927");
+    const second = client.getVenueShowtimes("PRHN", "HYD", "20260928");
+    expect(client.pending()).toBe(2);
+    await Promise.all([first, second]);
+    expect(client.pending()).toBe(0);
   });
 });
