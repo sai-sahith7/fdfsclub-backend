@@ -3,6 +3,12 @@ const logger = require("../utils/logger");
 
 let connecting = null;
 
+function connectOptions(uri) {
+  const options = { serverSelectionTimeoutMS: 10000 };
+  if (!/[?&]compressors=/i.test(uri)) options.compressors = ["zlib"];
+  return options;
+}
+
 const connectDB = () => {
   if (mongoose.connection.readyState === 1) return Promise.resolve(mongoose.connection);
   if (connecting) return connecting;
@@ -12,7 +18,7 @@ const connectDB = () => {
   }
 
   connecting = mongoose
-    .connect(process.env.MONGO, { serverSelectionTimeoutMS: 10000 })
+    .connect(process.env.MONGO, connectOptions(process.env.MONGO))
     .then(() => {
       logger.info("DB", "MongoDB connected");
       return mongoose.connection;
@@ -26,3 +32,4 @@ const connectDB = () => {
 };
 
 module.exports = connectDB;
+module.exports.connectOptions = connectOptions;

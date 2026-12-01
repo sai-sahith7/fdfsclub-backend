@@ -285,6 +285,60 @@ describe("scanAlerts", () => {
     expect(alert.status).toBe("ACTIVE");
   });
 
+  test("alerts stored without filters or venues still match and notify", async () => {
+    await seedBaseData();
+    const expiresAt = new Date(tomorrow);
+    expiresAt.setHours(23, 59, 0, 0);
+    await Alert.collection.insertOne({
+      _id: "legacy-alert",
+      user_email: "test@example.com",
+      movie: { id: 100, name: "Test Movie" },
+      city: { name: "Bengaluru" },
+      alert_date: tomorrow,
+      status: "ACTIVE",
+      expires_at: expiresAt,
+    });
+    districtClient.getShowtimes.mockResolvedValue(MOCK_SHOWTIME_RESPONSE);
+    districtClient.getSeatLayout.mockResolvedValueOnce([]);
+
+    const result = await scanAlerts();
+
+    expect(result.matches).toBe(1);
+    const alert = await Alert.findById("legacy-alert").lean();
+    expect(alert.status).toBe("ALERTED");
+    const notifications = await AlertNotification.find({ alert_id: "legacy-alert" }).lean();
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].status).toBe("sent");
+    expect(notifications[0].payload.movie).toBe("Test Movie");
+    expect(notifications[0].payload.matches[0].venue).toBe("PVR");
+  });
+
+  test("filters and picked theatres on a stored alert are still applied", async () => {
+    await seedBaseData();
+    const expiresAt = new Date(tomorrow);
+    expiresAt.setHours(23, 59, 0, 0);
+    const base = {
+      user_email: "test@example.com",
+      movie: { id: 100, name: "Test Movie" },
+      city: { name: "Bengaluru" },
+      alert_date: tomorrow,
+      expires_at: expiresAt,
+    };
+    const other = await Alert.create({ ...base, venues: [{ id: 999, name: "Elsewhere" }] });
+    const price = await Alert.create({ ...base, filters: { price_max: 200 } });
+    const lang = await Alert.create({ ...base, filters: { languages: ["english"] }, venues: [{ id: 500, name: "PVR" }] });
+    districtClient.getShowtimes.mockResolvedValue(MOCK_SHOWTIME_RESPONSE);
+
+    const result = await scanAlerts();
+
+    expect(result.scanned).toBe(3);
+    expect(districtClient.getShowtimes).toHaveBeenCalledTimes(1);
+    expect((await Alert.findById(other._id)).status).toBe("ACTIVE");
+    expect((await Alert.findById(price._id)).status).toBe("ACTIVE");
+    expect((await Alert.findById(lang._id)).status).toBe("ALERTED");
+    expect((await Alert.findById(other._id)).last_checked_at).toBeInstanceOf(Date);
+  });
+
   test("handles no active alerts gracefully", async () => {
     const result = await scanAlerts();
     expect(result.success).toBe(true);

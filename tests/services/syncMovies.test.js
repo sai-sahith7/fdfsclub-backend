@@ -157,6 +157,142 @@ describe("syncMovies (all cities)", () => {
   });
 });
 
+describe("syncMoviesForCity: batched writes", () => {
+  const MovieFormat = require("../../models/MovieFormat");
+  const MovieLanguage = require("../../models/MovieLanguage");
+
+  test("new movies get schema defaults and timestamps", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    districtClient.getGroupedMovies.mockResolvedValue([MOCK_GROUPED_MOVIES[1]]);
+
+    await syncMoviesForCity(city);
+
+    const movie = await Movie.findOne({ contentId: 200 }).lean();
+    expect(movie.requested_by_user).toBe(false);
+    expect(movie.created_at).toBeInstanceOf(Date);
+    expect(movie.updated_at).toBeInstanceOf(Date);
+    expect(movie.extras.genres).toEqual(["Comedy"]);
+    expect(movie.language_format_map).toEqual({ mc4: "Telugu" });
+  });
+
+  test("keeps requested_by_user and created_at on movies that already exist", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    const createdAt = new Date("2024-01-01T00:00:00Z");
+    await Movie.collection.insertOne({
+      contentId: 200, name: "Searched", requested_by_user: true, frmtids: ["old"],
+      created_at: createdAt, updated_at: createdAt,
+    });
+    districtClient.getGroupedMovies.mockResolvedValue([MOCK_GROUPED_MOVIES[1]]);
+
+    await syncMoviesForCity(city);
+
+    const movie = await Movie.findOne({ contentId: 200 }).lean();
+    expect(movie.requested_by_user).toBe(true);
+    expect(movie.created_at).toEqual(createdAt);
+    expect(movie.updated_at.getTime()).toBeGreaterThan(createdAt.getTime());
+    expect(movie.frmtids.sort()).toEqual(["fmt3", "mc4", "old"]);
+    expect(await Movie.countDocuments({})).toBe(1);
+  });
+
+  test("the same movie twice in one response merges both entries", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    districtClient.getGroupedMovies.mockResolvedValue([
+      { contentId: 300, name: "Twice", allScreenFormats: ["2D"], languageGroups: [{ language: "Tamil", fmtGrpId: "t1", screenFormats: [{ movieCode: "TA", screenFormat: "2D" }] }] },
+      { contentId: 300, name: "Twice (again)", allScreenFormats: ["3D"], languageGroups: [{ language: "Hindi", fmtGrpId: "h1", screenFormats: [{ movieCode: "HI", screenFormat: "3D" }] }] },
+    ]);
+
+    const result = await syncMoviesForCity(city);
+
+    expect(result.movies).toBe(1);
+    const movie = await Movie.findOne({ contentId: 300 }).lean();
+    expect(movie.name).toBe("Twice (again)");
+    expect(movie.frmtids.sort()).toEqual(["HI", "TA", "h1", "t1"]);
+    expect(movie.extras.language_variants.sort()).toEqual(["Hindi", "Tamil"]);
+    expect(movie.extras.screen_formats.sort()).toEqual(["2D", "3D"]);
+    expect(movie.language_format_map).toEqual({ TA: "Tamil", HI: "Hindi" });
+  });
+
+  test("skips movies without a valid contentId", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    districtClient.getGroupedMovies.mockResolvedValue([
+      { contentId: 0, name: "Zero" }, { contentId: null, name: "Null" }, { contentId: 400, name: "Good" },
+    ]);
+
+    const result = await syncMoviesForCity(city);
+
+    expect(result.movies).toBe(1);
+    expect((await Movie.find({}).lean()).map((movie) => movie.contentId)).toEqual([400]);
+  });
+
+  test("one bad movie does not stop the others", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    districtClient.getGroupedMovies.mockResolvedValue([
+      { contentId: 500, name: "Fine" },
+      { contentId: 501, name: "Bad runtime", duration: "not a number" },
+    ]);
+
+    const result = await syncMoviesForCity(city);
+
+    expect(result.success).toBe(true);
+    expect(result.movies).toBe(1);
+    expect((await Movie.find({}).lean()).map((movie) => movie.contentId)).toEqual([500]);
+  });
+
+  test("logs each skipped movie by name, even when every movie is invalid", async () => {
+    const logger = require("../../utils/logger");
+    const spy = jest.spyOn(logger, "error").mockImplementation(() => {});
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+
+    districtClient.getGroupedMovies.mockResolvedValue([
+      { contentId: 600, name: "Bad A", duration: "x" },
+      { contentId: 601, name: "Bad B", languageGroups: [{ language: "English", screenFormats: [{ movieCode: "EN.2D", screenFormat: "2D" }] }] },
+    ]);
+    const allBad = await syncMoviesForCity(city);
+
+    districtClient.getGroupedMovies.mockResolvedValue([
+      { contentId: 602, name: "Good" },
+      { contentId: 603, name: "Bad C", languageGroups: [{ language: "Hindi", screenFormats: [{ movieCode: "$HI", screenFormat: "2D" }] }] },
+    ]);
+    const mixed = await syncMoviesForCity(city);
+    const messages = spy.mock.calls.map(([, message]) => message);
+    spy.mockRestore();
+
+    expect(allBad).toMatchObject({ success: true, movies: 0 });
+    expect(mixed).toMatchObject({ success: true, movies: 1 });
+    expect(messages).toEqual([
+      "Failed to upsert movie Bad A (600)",
+      "Failed to upsert movie Bad B (601)",
+      "Failed to upsert movie Bad C (603)",
+    ]);
+    expect((await Movie.find({}).lean()).map((movie) => movie.contentId)).toEqual([602]);
+  });
+
+  test("catalogue rows are written once per city and existing rows are kept", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    await MovieFormat.create({ _id: 7, format_name: "2D" });
+    districtClient.getGroupedMovies.mockResolvedValue(MOCK_GROUPED_MOVIES);
+
+    await syncMoviesForCity(city);
+    await syncMoviesForCity(city);
+
+    expect((await MovieFormat.find({}).lean()).map((row) => row.format_name).sort()).toEqual(["2D", "IMAX 2D"]);
+    expect((await MovieFormat.findOne({ format_name: "2D" }).lean())._id).toBe(7);
+    expect((await MovieLanguage.find({}).lean()).map((row) => row.language_name).sort()).toEqual(["English", "Hindi", "Telugu"]);
+  });
+
+  test("a database failure reports the city as failed so a requested sync is retried", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    districtClient.getGroupedMovies.mockResolvedValue(MOCK_GROUPED_MOVIES);
+    const spy = jest.spyOn(Movie, "find").mockImplementationOnce(() => { throw new Error("db down"); });
+
+    const result = await syncMoviesForCity(city);
+    spy.mockRestore();
+
+    expect(result).toEqual({ success: false, error: "db down" });
+    expect(await Movie.countDocuments({})).toBe(0);
+  });
+});
+
 describe("syncMoviesForCity: filter catalogue", () => {
   const MovieFormat = require("../../models/MovieFormat");
   const MovieLanguage = require("../../models/MovieLanguage");

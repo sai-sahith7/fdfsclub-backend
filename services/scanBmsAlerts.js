@@ -18,6 +18,7 @@ const envInt = (name, fallback) => {
 
 const BMS_SCAN_BUDGET = envInt("BMS_SCAN_BUDGET", 40);
 const PICKED_SHARE = 0.7;
+const VENUE_SCAN_PROJECTION = "_id name address city_name location bms_venue_code";
 
 const lastFetchedAt = new Map();
 
@@ -79,7 +80,9 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
   }
 
   const today = parseIsoDate(toIsoDate(now));
-  const alerts = await Alert.find({ status: "ACTIVE", expires_at: { $gt: now }, alert_date: { $gte: today } }).lean();
+  const alerts = await Alert.find({ status: "ACTIVE", expires_at: { $gt: now }, alert_date: { $gte: today } })
+    .select(Alert.SCAN_PROJECTION)
+    .lean();
   if (alerts.length === 0) {
     logger.debug(TAG, "No active alerts");
     return { success: true, requests: 0, matches: 0 };
@@ -89,7 +92,9 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
   const cities = await City.find({ name: { $in: cityNames }, "bms_region.code": { $ne: null }, "bms_region.slug": { $ne: null } }).lean();
   if (cities.length === 0) return { success: true, requests: 0, matches: 0 };
 
-  const venues = await Venue.find({ city_name: { $in: cities.map((city) => city.name) }, source: "bookmyshow" }).lean();
+  const venues = await Venue.find({ city_name: { $in: cities.map((city) => city.name) }, source: "bookmyshow" })
+    .select(VENUE_SCAN_PROJECTION)
+    .lean();
   const venuesByCity = new Map();
   for (const venue of venues) {
     if (!venuesByCity.has(venue.city_name)) venuesByCity.set(venue.city_name, []);

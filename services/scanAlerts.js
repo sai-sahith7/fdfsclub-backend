@@ -24,7 +24,9 @@ async function scanAlerts() {
     status: "ACTIVE",
     expires_at: { $gt: now },
     alert_date: { $gte: today },
-  });
+  })
+    .select(Alert.SCAN_PROJECTION)
+    .lean();
 
   if (activeAlerts.length === 0) {
     logger.info(TAG, "No active alerts to scan");

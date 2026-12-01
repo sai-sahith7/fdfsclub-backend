@@ -77,4 +77,7 @@ alertSchema.index({ "movie.id": 1, "city.name": 1, status: 1 });
 
 alertSchema.index({ expires_at: 1 });
 
+const SCAN_PROJECTION = "_id user_email movie city alert_date venues filters";
+
 module.exports = mongoose.model("Alert", alertSchema);
+module.exports.SCAN_PROJECTION = SCAN_PROJECTION;

@@ -8,6 +8,46 @@ const { dedupeIgnoreCase } = require("../utils/normalize");
 
 const TAG = "SyncMovies";
 
+function catalogUpsert(field, name) {
+  return { updateOne: { filter: { [field]: name }, update: { $set: { [field]: name } }, upsert: true } };
+}
+
+function writeErrorsOf(error) {
+  if (Array.isArray(error.writeErrors)) return error.writeErrors;
+  return error.writeErrors ? [error.writeErrors] : [];
+}
+
+const landed = (result) => (result ? result.matchedCount + result.upsertedCount : 0);
+
+async function upsertAll(Model, ops, describe) {
+  if (ops.length === 0) return 0;
+  try {
+    return landed(await Model.bulkWrite(ops, { ordered: false, throwOnValidationError: true }));
+  } catch (error) {
+    // Some entries failed validation; the valid ones were still written.
+    if (error.name === "MongooseBulkWriteError") {
+      (error.results || []).forEach((result, i) => {
+        if (result instanceof Error) logger.error(TAG, `Failed to upsert ${describe(i)}`, result.message);
+      });
+      return landed(error.rawResult);
+    }
+    for (const validationError of error.mongoose?.validationErrors || []) {
+      logger.error(TAG, "Failed to upsert an entry", validationError.message);
+    }
+    const writeErrors = writeErrorsOf(error);
+    if (writeErrors.length === 0) {
+      logger.error(TAG, `Failed to upsert ${describe(null)}`, error.message);
+      return 0;
+    }
+    // A duplicate key means a parallel sync inserted the same row first.
+    const real = writeErrors.filter((writeError) => writeError.code !== 11000);
+    for (const writeError of real) {
+      logger.error(TAG, `Failed to upsert ${describe(null)}`, writeError.errmsg || error.message);
+    }
+    return error.result ? landed(error.result) : ops.length - writeErrors.length;
+  }
+}
+
 async function syncMoviesForCity(city) {
   logger.info(TAG, `Syncing movies for ${city.name} (ID: ${city._id})...`);
 
@@ -26,12 +66,24 @@ async function syncMoviesForCity(city) {
 
   logger.info(TAG, `Fetched ${groupedMovies.length} grouped movies for ${city.name}`);
 
-  let movieCount = 0;
-  let formatCount = 0;
-  let languageCount = 0;
+  const movies = groupedMovies.filter((gm) => gm.contentId > 0);
+  let existingById;
+  try {
+    const contentIds = [...new Set(movies.map((gm) => Number(gm.contentId)))];
+    const rows = await Movie.find({ contentId: { $in: contentIds } })
+      .select("contentId frmtids extras.language_variants extras.screen_formats language_format_map")
+      .lean();
+    existingById = new Map(rows.map((row) => [row.contentId, row]));
+  } catch (error) {
+    logger.error(TAG, `Failed to load existing movies for ${city.name}`, error.message);
+    return { success: false, error: error.message };
+  }
 
-  for (const gm of groupedMovies) {
-    if (!(gm.contentId > 0)) continue;
+  const movieOps = new Map();
+  const formatNames = new Set();
+  const languageNames = new Set();
+
+  for (const gm of movies) {
     const allFrmtids = new Set();
     const allLanguages = new Set();
     const allFormatNames = new Set();
@@ -52,6 +104,8 @@ async function syncMoviesForCity(city) {
 
     const screenFormats = dedupeIgnoreCase(Array.from(allFormatNames));
     const languages = dedupeIgnoreCase(Array.from(allLanguages));
+    screenFormats.forEach((name) => formatNames.add(name));
+    languages.forEach((name) => languageNames.add(name));
 
     const langFormatMap = {};
     for (const lg of gm.languageGroups || []) {
@@ -62,68 +116,63 @@ async function syncMoviesForCity(city) {
       }
     }
 
-    try {
-      const existing = await Movie.findOne({ contentId: gm.contentId })
-        .select("frmtids extras.language_variants extras.screen_formats language_format_map")
-        .lean();
-      const existingMap = existing?.language_format_map || {};
+    // Merge onto what is stored, and onto earlier entries for the same movie in this response.
+    const key = Number(gm.contentId);
+    const existing = existingById.get(key);
+    const merged = {
+      contentId: key,
+      frmtids: [...new Set([...(existing?.frmtids || []), ...allFrmtids])],
+      extras: {
+        language_variants: dedupeIgnoreCase([...(existing?.extras?.language_variants || []), ...languages]),
+        screen_formats: dedupeIgnoreCase([...(existing?.extras?.screen_formats || []), ...screenFormats]),
+      },
+      language_format_map: { ...(existing?.language_format_map || {}), ...langFormatMap },
+    };
+    existingById.set(key, merged);
 
-      await Movie.findOneAndUpdate(
-        { contentId: gm.contentId },
-        {
+    movieOps.set(key, {
+      updateOne: {
+        filter: { contentId: gm.contentId },
+        update: {
           $set: {
             name: gm.name,
             image_url: gm.posterUrl || null,
             runtime_minutes: gm.duration || null,
             censor: gm.censor || null,
-            frmtids: [...new Set([...(existing?.frmtids || []), ...allFrmtids])],
+            frmtids: merged.frmtids,
             release_date: gm.releaseDate || null,
             booking_status: gm.bookingStatus || null,
             "extras.genres": gm.genres || [],
-            "extras.language_variants": dedupeIgnoreCase([...(existing?.extras?.language_variants || []), ...languages]),
-            "extras.screen_formats": dedupeIgnoreCase([...(existing?.extras?.screen_formats || []), ...screenFormats]),
-            language_format_map: { ...existingMap, ...langFormatMap },
+            "extras.language_variants": merged.extras.language_variants,
+            "extras.screen_formats": merged.extras.screen_formats,
+            language_format_map: merged.language_format_map,
             last_seen_active_at: new Date(),
           },
           $setOnInsert: { contentId: gm.contentId },
         },
-        { upsert: true }
-      );
-      movieCount++;
-    } catch (error) {
-      logger.error(TAG, `Failed to upsert movie ${gm.name} (${gm.contentId})`, error.message);
-    }
-
-    for (const formatName of screenFormats) {
-      try {
-        await MovieFormat.findOneAndUpdate(
-          { format_name: formatName },
-          { $set: { format_name: formatName } },
-          { upsert: true }
-        );
-        formatCount++;
-      } catch (error) {
-        if (error.code !== 11000) {
-          logger.error(TAG, `Failed to upsert format ${formatName}`, error.message);
-        }
-      }
-    }
-
-    for (const langName of languages) {
-      try {
-        await MovieLanguage.findOneAndUpdate(
-          { language_name: langName },
-          { $set: { language_name: langName } },
-          { upsert: true }
-        );
-        languageCount++;
-      } catch (error) {
-        if (error.code !== 11000) {
-          logger.error(TAG, `Failed to upsert language ${langName}`, error.message);
-        }
-      }
-    }
+        upsert: true,
+      },
+    });
   }
+
+  const ops = [...movieOps.values()];
+  const movieCount = await upsertAll(Movie, ops, (i) => {
+    if (i == null) return `movies for ${city.name}`;
+    const { filter, update } = ops[i].updateOne;
+    return `movie ${update.$set.name} (${filter.contentId})`;
+  });
+  const formatList = [...formatNames];
+  const formatCount = await upsertAll(
+    MovieFormat,
+    formatList.map((name) => catalogUpsert("format_name", name)),
+    (i) => (i == null ? "formats" : `format ${formatList[i]}`)
+  );
+  const languageList = [...languageNames];
+  const languageCount = await upsertAll(
+    MovieLanguage,
+    languageList.map((name) => catalogUpsert("language_name", name)),
+    (i) => (i == null ? "languages" : `language ${languageList[i]}`)
+  );
 
   try {
     await City.findOneAndUpdate(
