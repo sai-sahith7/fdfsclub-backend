@@ -388,6 +388,10 @@ function parseEventShowtimes(payload, requestedDate = null) {
     }
   }
 
+  if (venues.size === 0 && dates.length > 0 && dates.every((day) => !day.open)) {
+    return { noShows: true, date: null, dates, venues: [], variants: [], title: null };
+  }
+
   const selected = dates.find((day) => day.selected)?.code || (showDates.size === 1 ? [...showDates][0] : null);
   if (!selected || !venues.has(selected)) return null;
 

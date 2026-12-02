@@ -314,6 +314,13 @@ describe("showtimes by movie (real BookMyShow responses)", () => {
     expect(parseEventShowtimes(fixture("by-event-no-shows"), "20261203")).toMatchObject({ noShows: true, venues: [], dates: [] });
   });
 
+  test("a strip of only disabled dates and no theatres is no shows", () => {
+    const parsed = parseEventShowtimes(fixture("by-event-all-dates-disabled"), "20261218");
+    expect(parsed).toMatchObject({ noShows: true, venues: [] });
+    expect(parsed.dates.length).toBeGreaterThan(0);
+    expect(parsed.dates.every((day) => !day.open)).toBe(true);
+  });
+
   test("anything unrecognisable is null, never 'no shows'", () => {
     expect(parseEventShowtimes(null)).toBeNull();
     expect(parseEventShowtimes({})).toBeNull();
