@@ -13,6 +13,8 @@ services:
       - "127.0.0.1:5000:5000"
     env_file:
       - .env
+      - path: .env.mail
+        required: false
     logging: *default-logging
     profiles:
       - api
@@ -25,6 +27,8 @@ services:
     command: ["node", "worker.js"]
     env_file:
       - .env
+      - path: .env.mail
+        required: false
     healthcheck:
       disable: true
     logging: *default-logging
@@ -39,6 +43,8 @@ services:
     command: ["node", "worker.js"]
     env_file:
       - .env
+      - path: .env.mail
+        required: false
     environment:
       WORKER_ROLE: bookmyshow
     healthcheck:

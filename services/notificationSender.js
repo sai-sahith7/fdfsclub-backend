@@ -6,18 +6,7 @@ const logger = require("../utils/logger");
 const districtClient = require("../clients/districtClient");
 const { buildMovieUrl } = require("../utils/districtLink");
 const { renderAlertEmail, renderAlertText, buildAlertSubject } = require("../renderers/emailTemplate");
-const { APP_NAME } = require("../constants/appConstants");
-const nodemailer = require("nodemailer");
-
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || 'localhost',
-  port: Number(process.env.SMTP_PORT) || 1025,
-  secure: Number(process.env.SMTP_PORT) === 465,
-  auth: process.env.SMTP_USER ? {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS
-  } : undefined
-});
+const { sendMail } = require("./mailer");
 
 const TAG = "NotificationSender";
 
@@ -128,11 +117,11 @@ async function sendNotification(alert, matches) {
 
   for (const notification of notifications) {
     try {
-      await dispatchNotification(notification, user, alert);
+      const delivery = await dispatchNotification(notification, user, alert);
 
       await AlertNotification.findOneAndUpdate(
         { _id: notification._id },
-        { $set: { status: "sent", sent_at: new Date() } }
+        { $set: { status: "sent", sent_at: new Date(), provider: delivery?.provider || null } }
       );
       logger.info(TAG, `Sent ${notification.channel} notification ${notification._id}`);
     } catch (error) {
@@ -151,20 +140,14 @@ async function dispatchNotification(notification, user, alert) {
   if (notification.channel === "email") {
     const html = renderAlertEmail(payload);
 
-    try {
-      await transporter.sendMail({
-        from: process.env.EMAIL_FROM || `"${APP_NAME} Alerts" <alerts@localhost>`,
-        to: user.email,
-        subject: buildAlertSubject(payload),
-        html,
-        text: renderAlertText(payload),
-      });
-      logger.info(TAG, `Sent email to ${user.email} for ${payload.movie} with ${payload.matches.length} matches`);
-    } catch (error) {
-      logger.error(TAG, `Nodemailer failed to send email to ${user.email}`, error.message);
-      throw error;
-    }
-    return;
+    const { provider } = await sendMail({
+      to: user.email,
+      subject: buildAlertSubject(payload),
+      html,
+      text: renderAlertText(payload),
+    });
+    logger.info(TAG, `Sent email to ${user.email} for ${payload.movie} with ${payload.matches.length} matches via ${provider}`);
+    return { provider };
   }
 
   if (notification.channel === "telegram") {

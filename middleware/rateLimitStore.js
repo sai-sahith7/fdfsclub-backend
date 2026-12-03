@@ -1,4 +1,4 @@
-const { Redis } = require("@upstash/redis");
+const { getRedis } = require("../config/redis");
 const logger = require("../utils/logger");
 
 const TAG = "RateLimit";
@@ -14,19 +14,6 @@ if ttl < 0 then
 end
 return { hits, ttl }
 `;
-
-let client;
-
-function getRedis() {
-  if (client !== undefined) return client;
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  client = url && token ? new Redis({ url, token, retry: { retries: 1, backoff: () => 100 } }) : null;
-  if (!client && process.env.NODE_ENV === "production") {
-    logger.warn(TAG, "UPSTASH_REDIS_REST_URL/TOKEN not set, rate limits are counted per server instance");
-  }
-  return client;
-}
 
 async function withTimeout(promise) {
   let timer;
@@ -69,9 +56,15 @@ class RedisRateLimitStore {
   }
 }
 
+let warnedNoRedis = false;
+
 function createRateLimitStore(prefix) {
   if (process.env.NODE_ENV === "test") return undefined;
   const redis = getRedis();
+  if (!redis && process.env.NODE_ENV === "production" && !warnedNoRedis) {
+    warnedNoRedis = true;
+    logger.warn(TAG, "UPSTASH_REDIS_REST_URL/TOKEN not set, rate limits are counted per server instance");
+  }
   return redis ? new RedisRateLimitStore(prefix, redis) : undefined;
 }
 

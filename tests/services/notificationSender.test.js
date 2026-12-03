@@ -76,6 +76,7 @@ describe("sendNotification", () => {
     expect(notifications.length).toBe(1);
     expect(notifications[0].channel).toBe("email");
     expect(notifications[0].status).toBe("sent");
+    expect(notifications[0].provider).toBe("smtp");
     expect(notifications[0].payload.movie).toBe("Test Movie");
     expect(notifications[0].payload.matches[0].venue).toBe("PVR Cinemas");
     expect(notifications[0].payload.matches[0].showtime).toBe("2024-07-25T14:30:00");

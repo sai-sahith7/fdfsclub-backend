@@ -1,4 +1,5 @@
 require("dotenv").config();
+require("dotenv").config({ path: ".env.mail" });
 
 const express = require("express");
 const cors = require("cors");

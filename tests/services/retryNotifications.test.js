@@ -71,7 +71,7 @@ describe("retryFailedNotifications", () => {
     const sendMail = nodemailer.createTransport.mock.results.at(-1).value.sendMail;
     expect(JSON.stringify(sendMail.mock.calls.at(-1)[0])).toContain("Prasads Multiplex");
     const notification = await AlertNotification.findOne({ alert_id: alert._id }).lean();
-    expect(notification).toMatchObject({ status: "sent", retry_count: 2 });
+    expect(notification).toMatchObject({ status: "sent", retry_count: 2, provider: "smtp" });
   });
 
   test("does not retry notifications with retry_count >= 3", async () => {

@@ -46,6 +46,7 @@ const alertNotificationSchema = new mongoose.Schema(
 
     retry_count: { type: Number, default: 0 },
     sent_at: { type: Date, default: null },
+    provider: { type: String, default: null },
   },
   {
     timestamps: { createdAt: "created_at", updatedAt: "updated_at" },

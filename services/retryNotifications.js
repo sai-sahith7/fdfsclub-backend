@@ -65,11 +65,11 @@ async function retryFailedNotifications() {
     }
 
     try {
-      await dispatchNotification(notification, user, alert);
+      const delivery = await dispatchNotification(notification, user, alert);
 
       await AlertNotification.updateOne(
         { _id: notification._id },
-        { $set: { status: "sent", sent_at: new Date() } }
+        { $set: { status: "sent", sent_at: new Date(), provider: delivery?.provider || null } }
       );
       succeeded++;
       logger.info(TAG, `Retry succeeded for notification ${notification._id}`);
