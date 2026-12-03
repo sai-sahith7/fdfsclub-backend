@@ -172,3 +172,102 @@ describe("when a theatre opened", () => {
     expect(ask({ now: T0 + 600_000 })).toMatchObject({ state: OPEN, openedAt: T0 + 600_000 });
   });
 });
+
+describe("byMovieView", () => {
+  const NOW = 1_900_000_000_000;
+  const show = (id) => ({ SessionId: id, ShowDateCode: "20261205", ShowDateTime: "202612051900", CutOffDateTime: "202612051845", AvailStatus: "3", ScreenName: "", Categories: [] });
+  const answer = (venues, { variants = [], date = "20261205", shows } = {}) => ({
+    noShows: false, date, dates: [{ code: date, open: true }], venues, variants, title: "The Paradise",
+    shows: shows || Object.fromEntries(venues.map((venue) => [venue, [show(`${venue}-1`)]])),
+  });
+  const teach = (code, language = "English", dimension = "2D") =>
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: code, EventLanguage: language, EventDimension: dimension } }] }] }, NOW);
+  const view = (options = {}) =>
+    availability.byMovieView({ region: "HYD", movieName: "The Paradise", venueCode: "PRHN", date: "20261205", now: NOW, ...options });
+
+  beforeEach(() => availability.reset());
+
+  test("a fresh answer listing the theatre gives its sessions with the variant's format", () => {
+    teach("ET1");
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    const result = view();
+    expect(result.missing).toEqual([]);
+    expect(result.event.variants).toEqual([{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" }, shows: [show("PRHN-1")] }]);
+  });
+
+  test("a fresh answer not listing the theatre settles it with no sessions", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["AAAA"]), NOW);
+    expect(view()).toEqual({ missing: [], at: NOW, event: null });
+  });
+
+  test("a listed theatre whose variant format is unknown cannot be answered", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    expect(view()).toBeNull();
+  });
+
+  test("an answer without shows cannot be answered", () => {
+    teach("ET1");
+    const bare = answer(["PRHN"]);
+    delete bare.shows;
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", bare, NOW);
+    expect(view()).toBeNull();
+  });
+
+  test("every variant BookMyShow lists must have a fresh answer", () => {
+    teach("ET1");
+    teach("ET2", "Telugu");
+    const variants = [{ eventCode: "ET1", language: "English" }, { eventCode: "ET2", language: "Telugu" }];
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"], { variants }), NOW);
+    expect(view().missing).toEqual(["ET2"]);
+    expect(view({ languages: ["english"] }).missing).toEqual([]);
+    expect(view({ languages: ["Telugu"] }).missing).toEqual(["ET2"]);
+  });
+
+  test("answers are only used while fresh and newer than the theatre's last check", () => {
+    teach("ET1");
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    expect(view({ newerThan: NOW }).missing).toEqual(["ET1"]);
+    expect(view({ now: NOW + availability.SESSIONS_MAX_AGE_MS + 1 }).missing).toEqual(["ET1"]);
+    expect(view({ now: NOW + availability.EVENT_MAX_AGE_MS + 1 })).toBeNull();
+  });
+
+  test("another date or region is never used", () => {
+    teach("ET1");
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    expect(view({ date: "20261206" })).toBeNull();
+    expect(view({ region: "BANG" })).toBeNull();
+  });
+});
+
+describe("byMovieView never leaves out a variant it knows of", () => {
+  const NOW = 1_900_000_000_000;
+  const answer = (venues) => ({
+    noShows: false, date: "20261205", dates: [{ code: "20261205", open: true }], venues, variants: [], title: "The Paradise",
+    shows: Object.fromEntries(venues.map((venue) => [venue, [{ SessionId: `${venue}-1`, ShowDateCode: "20261205", ShowDateTime: "202612051900", CutOffDateTime: "", AvailStatus: "3", ScreenName: "", Categories: [] }]])),
+  });
+  const view = (options = {}) =>
+    availability.byMovieView({ region: "HYD", movieName: "The Paradise", venueCode: "PRHN", date: "20261205", now: NOW, ...options });
+
+  beforeEach(() => availability.reset());
+
+  test("a code known for the movie but missing from BookMyShow's variant list still has to be answered", () => {
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } }] }] }, NOW);
+    availability.learnCode("The Paradise", "ET9", NOW);
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    expect(view().missing).toEqual(["ET9"]);
+  });
+
+  test("once that code is answered as having no shows, the theatre can be settled", () => {
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } }] }] }, NOW);
+    availability.learnCode("The Paradise", "ET9", NOW);
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["PRHN"]), NOW);
+    availability.recordEvent("HYD", "theparadise", "ET9", "20261205", { noShows: true, date: null, dates: [], venues: [], shows: {}, variants: [], title: null }, NOW);
+    expect(view().missing).toEqual([]);
+  });
+
+  test("an unreadable answer for a theatre's variant is never used", () => {
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } }] }] }, NOW);
+    availability.recordEvent("HYD", "theparadise", "ET1", "20261205", { ...answer(["PRHN"]), shows: null }, NOW);
+    expect(view()).toBeNull();
+  });
+});

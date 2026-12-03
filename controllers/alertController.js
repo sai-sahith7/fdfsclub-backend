@@ -70,7 +70,10 @@ const getAlert = async (req, res) => {
 
     const notifications = await AlertNotification.find({
       alert_id: alert._id,
-    }).sort({ created_at: -1 }).lean();
+    })
+      .select("-payload.seat_layout -payload.matches.areas")
+      .sort({ created_at: -1 })
+      .lean();
 
     sendSuccess(res, AlertDTO.toDetailResponse(alert, notifications));
   } catch (error) {

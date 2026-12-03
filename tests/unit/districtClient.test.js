@@ -48,4 +48,24 @@ describe("DistrictClient", () => {
       expect(client.http.defaults.headers.Cookie).toContain(client.deviceId);
     });
   });
+
+  describe("showtimes", () => {
+    const query = { contentId: 241183, cityName: "Hyderabad", date: "2026-12-03", lat: 17.38, lng: 78.48 };
+    const httpError = (status, data) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data } });
+
+    test("a movie District does not list in the city yet has no shows", async () => {
+      client.http.get = jest.fn().mockRejectedValue(httpError(400, { errors: [], msg: "Content not found", code: 32 }));
+      await expect(client.getShowtimes(query)).resolves.toEqual({ cinemas: [], dates: [] });
+    });
+
+    test("any other bad request still fails", async () => {
+      client.http.get = jest.fn().mockRejectedValue(httpError(400, { msg: "Invalid params", code: 1 }));
+      await expect(client.getShowtimes(query)).rejects.toThrow("400");
+    });
+
+    test("server errors still fail", async () => {
+      client.http.get = jest.fn().mockRejectedValue(httpError(500, { code: 32 }));
+      await expect(client.getShowtimes(query)).rejects.toThrow("500");
+    });
+  });
 });

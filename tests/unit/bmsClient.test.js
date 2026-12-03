@@ -400,3 +400,85 @@ describe("showtimes by movie (real BookMyShow responses)", () => {
     expect(client.pending()).toBe(0);
   });
 });
+
+describe("shows in a by-movie answer", () => {
+  test("each listed theatre keeps its shows for the selected date", () => {
+    const parsed = parseEventShowtimes(fixture("by-event-single-variant-open"), "20261202");
+    expect(Object.keys(parsed.shows).sort()).toEqual([...parsed.venues].sort());
+    expect(parsed.shows.AMBH[0]).toEqual({
+      SessionId: "123407", ShowDateCode: "20261202", ShowDateTime: "202612021335", CutOffDateTime: "202612021420",
+      AvailStatus: "1", ScreenName: "",
+      Categories: [{ PriceDesc: "PLATINUM", AreaCatCode: "0000000001", CurPrice: "350.00", AvailStatus: "1" }],
+    });
+    expect(Object.values(parsed.shows).flat().every((show) => show.ShowDateCode === parsed.date)).toBe(true);
+  });
+
+  test("no shows has no theatres' shows", () => {
+    expect(parseEventShowtimes(fixture("by-event-no-shows"), "20261203").shows).toEqual({});
+    expect(parseEventShowtimes(fixture("by-event-all-dates-disabled"), "20261218").shows).toEqual({});
+  });
+
+  test("sessions built from a by-movie answer equal the theatre's own sessions, except the screen name", async () => {
+    const parsed = parseEventShowtimes(fixture("by-event-paired"), "20261204");
+    const { client } = clientWith([["/api/v3/mobile/showtimes/byvenue", 200, fixture("by-venue-paired")]]);
+    const { events } = await client.getVenueShowtimes("PRHN", "HYD", "20261204");
+    const variant = events[0].variants.find((entry) => entry.child.EventCode === "ET00524518");
+    const options = { cinemaId: 7, bookingUrl: "https://example.test" };
+
+    const fromTheatre = toDistrictSessions({ variants: [variant] }, options);
+    const fromMovie = toDistrictSessions({ variants: [{ child: variant.child, shows: parsed.shows.PRHN }] }, options);
+
+    expect(fromTheatre.length).toBeGreaterThan(0);
+    expect(fromMovie.map(({ screen, ...rest }) => rest)).toEqual(fromTheatre.map(({ screen, ...rest }) => rest));
+    expect(fromMovie.every((session) => session.screen === "")).toBe(true);
+  });
+});
+
+describe("shows in a by-movie answer that cannot be trusted", () => {
+  const answerWith = (showtimes, extraCards = []) => ({
+    data: {
+      topStickyWidgets: [{ type: "vertical-text-list", id: "20261205", styleId: "date-selected" }],
+      showtimeWidgets: [
+        { type: "venue-card", additionalData: { venueCode: "PRHN" }, showtimes },
+        ...extraCards,
+      ],
+      header: { title: { text: "The Paradise" } },
+    },
+  });
+  const show = (overrides = {}) => ({
+    additionalData: {
+      sessionId: "1", showDateCode: "20261205", showDateTime: "202612051900", cutOffDateTime: "202612051845", availStatus: "3",
+      categories: [{ priceDesc: "GOLD", areaCatCode: "1", curPrice: "250.00", availStatus: "3" }],
+      ...overrides,
+    },
+  });
+
+  test("a readable answer keeps the shows", () => {
+    expect(parseEventShowtimes(answerWith([show()]), "20261205").shows.PRHN).toHaveLength(1);
+  });
+
+  test.each([
+    ["no show time", { showDateTime: undefined }],
+    ["a show time in another format", { showDateTime: "2026-12-05T19:00" }],
+    ["no seat categories", { categories: [] }],
+    ["a category without a price", { categories: [{ priceDesc: "GOLD", areaCatCode: "1", availStatus: "3" }] }],
+    ["no session id", { sessionId: undefined }],
+  ])("a show with %s makes the whole date's shows unusable, while theatres are still listed", (label, overrides) => {
+    const parsed = parseEventShowtimes(answerWith([show(), show({ sessionId: "2", ...overrides })]), "20261205");
+    expect(parsed.venues).toEqual(["PRHN"]);
+    expect(parsed.shows).toBeNull();
+  });
+
+  test("a theatre listed twice keeps each show once", () => {
+    const parsed = parseEventShowtimes(answerWith([show()], [{ type: "venue-card", additionalData: { venueCode: "PRHN" }, showtimes: [show()] }]), "20261205");
+    expect(parsed.shows.PRHN).toHaveLength(1);
+  });
+
+  test("every real by-movie answer we keep is readable", () => {
+    for (const [name, date] of [["by-event-single-variant-open", "20261202"], ["by-event-multi-variant-substituted-date", "20261217"], ["by-event-telugu-variant", "20261218"], ["by-event-paired", "20261204"]]) {
+      const parsed = parseEventShowtimes(fixture(name), date);
+      expect(parsed.shows).not.toBeNull();
+      expect(Object.keys(parsed.shows).sort()).toEqual([...parsed.venues].sort());
+    }
+  });
+});

@@ -35,6 +35,8 @@ const AGE_SCORE_CAP = 40;
 const VENUE_SCAN_PROJECTION = "_id name address city_name location bms_venue_code";
 
 const lastFetchedAt = new Map();
+const lastAnsweredAt = new Map();
+const lastTheatreAt = new Map();
 const firstSeenAt = new Map();
 const moviesAtLastFetch = new Map();
 const byMovieHealth = { failures: 0, disabledUntil: 0 };
@@ -94,9 +96,7 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
   }
 
   const today = parseIsoDate(toIsoDate(now));
-  const alerts = await Alert.find({ status: "ACTIVE", expires_at: { $gt: now }, alert_date: { $gte: today } })
-    .select(Alert.SCAN_PROJECTION)
-    .lean();
+  const alerts = await Alert.findForScan(now, today);
   if (alerts.length === 0) {
     logger.debug(TAG, "No active alerts");
     return { success: true, requests: 0, matches: 0 };
@@ -151,7 +151,7 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
   }
 
   const seenKeys = new Set(items.map((item) => item.key));
-  for (const map of [firstSeenAt, lastFetchedAt, moviesAtLastFetch]) {
+  for (const map of [firstSeenAt, lastFetchedAt, lastAnsweredAt, lastTheatreAt, moviesAtLastFetch]) {
     for (const itemKey of map.keys()) if (!seenKeys.has(itemKey)) map.delete(itemKey);
   }
   for (const item of items) if (!firstSeenAt.has(item.key)) firstSeenAt.set(item.key, cycleStart);
@@ -194,7 +194,9 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
     count < directCost || (count === directCost && !askedMovies.has(`${group.region.code}|${group.movieKey}`));
   const failedGroups = new Set();
   let matches = 0;
-  let checked = 0;
+  const checkedKeys = new Set();
+  const answeredKeys = new Set();
+  const openWhenAnswered = new Map();
 
   const ageMinutes = (at) => Math.min(AGE_SCORE_CAP, Math.max(0, (clock() - at) / 60000));
   const bonus = (item) => (item.tier === 0 ? PICKED_BONUS : 0);
@@ -217,6 +219,41 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
     const open = item.live.filter((alert, i) => item.results[i].state === availability.OPEN);
     item.openedAt = Math.max(0, ...item.results.filter((result) => result.state === availability.OPEN).map((result) => result.openedAt));
     item.openMovies = new Set(open.map((alert) => titleKey(alert.movie?.name)));
+    item.answer = gating && item.state === availability.OPEN ? answerFromMovies(item) : null;
+  }
+
+  function answerFromMovies(item) {
+    const region = item.city.bms_region;
+    const dateCode = dateCodeOf(item);
+    const answer = { at: 0, match: false, movies: new Set(), missing: new Map() };
+    for (const [i, alert] of item.live.entries()) {
+      const state = item.results[i].state;
+      if (state === availability.UNKNOWN) return null;
+      if (state === availability.CLOSED) continue;
+      const view = availability.byMovieView({
+        region: region.code,
+        movieName: alert.movie?.name,
+        venueCode: item.venue.bms_venue_code,
+        date: dateCode,
+        languages: alert.filters?.languages || [],
+        now: clock(),
+        newerThan: Math.max(lastFetchedAt.get(item.key) || 0, lastAnsweredAt.get(item.key) || 0),
+      });
+      if (!view) return null;
+      const movieKey = titleKey(alert.movie?.name);
+      if (view.missing.length > 0) {
+        if (!answer.missing.has(movieKey)) answer.missing.set(movieKey, new Set());
+        view.missing.forEach((code) => answer.missing.get(movieKey).add(code));
+        continue;
+      }
+      answer.at = Math.max(answer.at, view.at);
+      if (!view.event) continue;
+      const cinema = toCinema({ venue: item.venue, region, dateCode, movie: alert.movie, showtimes: { events: [view.event] } });
+      if (!cinema) continue;
+      answer.movies.add(movieKey);
+      if (matchAlert(alert, [cinema]).length > 0) answer.match = true;
+    }
+    return answer;
   }
 
   function planTasks() {
@@ -281,15 +318,22 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
       }
     }
 
+    const theatreTasks = [];
+    const openChecks = new Map();
     for (const item of items) {
       if (item.live.length === 0 || processed.has(item.key)) continue;
       const last = lastFetchedAt.get(item.key) || 0;
       const fresh = cachedItem(item);
       const recent = now - last < MIN_RECHECK_MS;
+      const lastTheatre = lastTheatreAt.get(item.key) || firstSeenAt.get(item.key);
+      const safetyDue = now - lastTheatre >= SAFETY_CHECK_MS;
+      const answer = item.answer;
+      const answerable = Boolean(answer) && !answer.match && answer.missing.size === 0 && answer.at > 0 && !safetyDue;
       let score = null;
       let reason = "cached";
       if (item.state === availability.OPEN) {
-        if (item.openedAt > last) [score, reason] = [100, "theatre:opened"];
+        if (answer?.match) [score, reason] = [105, "theatre:matched-by-movie"];
+        else if (item.openedAt > last || openedSinceAnswered(item)) [score, reason] = [100, "theatre:opened"];
         else if (
           [...item.openMovies].some((movieKey) => !moviesAtLastFetch.get(item.key)?.has(movieKey)) &&
           last < item.openedAt + CDN_MAX_AGE_MS &&
@@ -298,16 +342,49 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
           [score, reason] = [95, "theatre:opened-confirm"];
         }
         else if (now - last >= OPEN_RECHECK_MS) [score, reason] = [40 + ageMinutes(last), "theatre:open-recheck"];
+        else if (safetyDue) [score, reason] = [20 + ageMinutes(lastTheatre), "theatre:safety"];
       } else if (item.state === availability.UNKNOWN) {
         if (!last) [score, reason] = [85, "theatre:first"];
         else if (!recent) [score, reason] = [40 + ageMinutes(last), "theatre:unknown-recheck"];
       } else if (forced.has(item) && !recent) {
         [score, reason] = [forced.get(item), "theatre:instead-of-movie"];
-      } else if (now - (last || firstSeenAt.get(item.key)) >= SAFETY_CHECK_MS) {
-        [score, reason] = [20 + ageMinutes(last || firstSeenAt.get(item.key)), "theatre:safety"];
+      } else if (safetyDue) {
+        [score, reason] = [20 + ageMinutes(lastTheatre), "theatre:safety"];
+      }
+      if (answerable && !fresh) {
+        tasks.push({ kind: "answer", item, answer, due: score != null, free: true, date: dateCodeOf(item), since: last, score: 0 });
+        continue;
       }
       if (score == null && !fresh) continue;
-      tasks.push({ kind: "venue", reason, item, date: dateCodeOf(item), since: last || firstSeenAt.get(item.key), free: fresh, score: (score ?? 0) + bonus(item) });
+      const task = { kind: "venue", reason, item, date: dateCodeOf(item), since: last || firstSeenAt.get(item.key), free: fresh, score: (score ?? 0) + bonus(item) };
+      theatreTasks.push(task);
+      if (!fresh && !safetyDue && answer?.missing.size > 0 && (reason === "theatre:opened" || reason === "theatre:open-recheck")) {
+        for (const [movieKey, codes] of answer.missing) {
+          const checkKey = `${item.city.bms_region.code}|${movieKey}|${task.date}`;
+          if (!openChecks.has(checkKey)) {
+            openChecks.set(checkKey, { key: `open|${checkKey}`, region: item.city.bms_region, movieKey, date: task.date, codes: new Set(), tasks: [] });
+          }
+          const check = openChecks.get(checkKey);
+          codes.forEach((code) => check.codes.add(code));
+          check.tasks.push(task);
+        }
+      }
+    }
+
+    const replaced = new Map();
+    for (const check of openChecks.values()) {
+      const codes = [...check.codes].filter((code) => !asked.has(`${check.region.code}|${code}|${check.date}`));
+      if (!gateOpen || failedGroups.has(check.key) || codes.length === 0 || codes.length !== check.codes.size) continue;
+      if (codes.length >= check.tasks.length) continue;
+      const score = Math.max(...check.tasks.map((task) => task.score));
+      const since = Math.min(...check.tasks.map((task) => task.since));
+      for (const code of codes) tasks.push({ kind: "byMovie", reason: "movie:open-check", group: check, code, date: check.date, since, score });
+      check.tasks.forEach((task) => replaced.set(task, (replaced.get(task) || 0) + 1));
+    }
+    for (const task of theatreTasks) {
+      const buckets = [...(task.item.answer?.missing.keys() || [])].length;
+      if (buckets > 0 && replaced.get(task) === buckets) continue;
+      tasks.push(task);
     }
     return tasks;
   }
@@ -334,6 +411,25 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
     }
   }
 
+  function openedSinceAnswered(item) {
+    const before = openWhenAnswered.get(item.key);
+    return Boolean(before) && [...item.openMovies].some((movieKey) => !before.has(movieKey));
+  }
+
+  function answerTheatre(item, answer, due) {
+    checkedKeys.add(item.key);
+    answeredKeys.add(item.key);
+    openWhenAnswered.set(item.key, new Set(item.openMovies));
+    lastAnsweredAt.set(item.key, answer.at);
+    if (due) {
+      lastFetchedAt.set(item.key, answer.at);
+      moviesAtLastFetch.set(item.key, answer.movies);
+    }
+    for (const alert of item.alerts) {
+      if (!notifiedIds.has(String(alert._id))) checkedAlertIds.add(alert._id);
+    }
+  }
+
   async function checkTheatre(item, free) {
     if (free && !cachedItem(item)) return false;
     processed.add(item.key);
@@ -355,12 +451,14 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
       if (result.error instanceof BmsBlockedError) return;
       logger.warn(TAG, `No showtimes for ${item.venue.name} on ${item.date}`, result.error.message);
       lastFetchedAt.set(item.key, clock());
-      checked++;
+      lastTheatreAt.set(item.key, clock());
+      checkedKeys.add(item.key);
       return;
     }
     const showtimes = result.value;
-    checked++;
+    checkedKeys.add(item.key);
     lastFetchedAt.set(item.key, clock());
+    lastTheatreAt.set(item.key, clock());
     availability.learnFromVenue(showtimes, clock());
 
     const moviesHere = new Set();
@@ -385,15 +483,18 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
 
   for (;;) {
     const tasks = planTasks();
-    const free = tasks.filter((task) => task.kind === "venue" && task.free);
+    const free = tasks.filter((task) => task.free);
     let freeChecked = 0;
     for (const task of free) {
       if (stoppedBy) break;
-      if ((await checkTheatre(task.item, true)) !== false) freeChecked++;
+      if (task.kind === "answer") {
+        answerTheatre(task.item, task.answer, task.due);
+        freeChecked++;
+      } else if ((await checkTheatre(task.item, true)) !== false) freeChecked++;
     }
     if (stoppedBy) break;
     if (freeChecked > 0) continue;
-    const paid = tasks.filter((task) => !(task.kind === "venue" && task.free));
+    const paid = tasks.filter((task) => !task.free);
     if (paid.length === 0 || !canSpend()) break;
     paid.sort((a, b) => b.score - a.score || a.since - b.since || a.date.localeCompare(b.date));
     const task = paid[0];
@@ -418,14 +519,16 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
   }
 
   const pending = new Set(planTasks().filter((task) => task.kind === "venue").map((task) => task.item.key));
-  const skipped = items.filter((item) => !processed.has(item.key) && !pending.has(item.key)).length;
+  const checked = checkedKeys.size;
+  const answered = [...answeredKeys].filter((itemKey) => !processed.has(itemKey)).length;
+  const skipped = items.filter((item) => !processed.has(item.key) && !answeredKeys.has(item.key) && !pending.has(item.key)).length;
   const deferred = pending.size;
   const usage = client.usage ? client.usage() : null;
   logger.info(
     TAG,
     `BookMyShow cycle in ${clock() - cycleStart}ms: ${requests}/${budget} requests ` +
       `(${counts.venues} theatres, ${counts.byMovie} by-movie, ${counts.lists} lists), ` +
-      `${checked}/${items.length} theatre-days checked, ${skipped} not open yet, ${deferred} deferred, ${matches} matches` +
+      `${checked}/${items.length} theatre-days checked (${answered} from by-movie), ${skipped} not open yet, ${deferred} deferred, ${matches} matches` +
       (paced ? `, ${Math.round(client.interval() / 1000)} s apart` : "") +
       (usage ? `, today ${usage.sentToday}/${usage.dailyCap}` : "") +
       (stoppedBy ? `, stopped: ${stoppedBy}` : "")
@@ -436,6 +539,7 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
     requests,
     items: items.length,
     checked,
+    answered,
     skipped,
     deferred,
     matches,
@@ -449,6 +553,8 @@ async function scanBmsAlerts({ client = bmsClient, budget = BMS_SCAN_BUDGET, now
 
 function resetScanState() {
   lastFetchedAt.clear();
+  lastAnsweredAt.clear();
+  lastTheatreAt.clear();
   moviesAtLastFetch.clear();
   firstSeenAt.clear();
   byMovieHealth.failures = 0;

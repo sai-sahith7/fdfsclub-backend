@@ -8,9 +8,12 @@ const EVENT_REFRESH_MS = 5 * 60 * 1000;
 const EVENT_MAX_AGE_MS = 2 * 3600 * 1000;
 const LIST_REFRESH_MS = 30 * 60 * 1000;
 const CODE_TTL_MS = 7 * 24 * 3600 * 1000;
+const SESSIONS_MAX_AGE_MS = 3 * 60 * 1000;
 
 const codesByTitle = new Map();
 const codeLanguages = new Map();
+const codeInfo = new Map();
+const variantSets = new Map();
 const regionVariants = new Map();
 const eventStates = new Map();
 const presence = new Map();
@@ -32,7 +35,12 @@ function learnFromList(movies, now) {
 
 function learnFromVenue(showtimes, now) {
   for (const event of showtimes?.events || []) {
-    for (const { child } of event.variants || []) learnCode(event.title, child?.EventCode, now, child?.EventLanguage);
+    for (const { child } of event.variants || []) {
+      learnCode(event.title, child?.EventCode, now, child?.EventLanguage);
+      if (/^ET\d+$/.test(String(child?.EventCode || ""))) {
+        codeInfo.set(String(child.EventCode), { EventCode: child.EventCode, EventLanguage: child.EventLanguage, EventDimension: child.EventDimension });
+      }
+    }
   }
 }
 
@@ -61,18 +69,24 @@ function recordEvent(region, movieKey, eventCode, requestedDate, parsed, now) {
     if (movieKey) regionVariants.set(key(region, movieKey), { at: now, codes });
   }
 
-  if (parsed.date) setPresence(key(region, eventCode, parsed.date), parsed.venues, now);
+  if (parsed.date) {
+    setPresence(key(region, eventCode, parsed.date), parsed.venues, now, parsed.shows);
+    if (movieKey) {
+      const codes = parsed.variants.length > 0 ? parsed.variants.map((variant) => variant.eventCode) : [eventCode];
+      variantSets.set(key(region, movieKey, parsed.date), { at: now, codes: new Set([...codes, eventCode]) });
+    }
+  }
   // BookMyShow answers with its earliest open date when the asked date has no shows for this variant.
   if (requestedDate && parsed.date && parsed.date !== requestedDate && dateState(parsed.dates, requestedDate) !== OPEN) {
-    setPresence(key(region, eventCode, requestedDate), [], now);
+    setPresence(key(region, eventCode, requestedDate), [], now, {});
   }
 }
 
-function setPresence(presenceKey, venueCodes, now) {
+function setPresence(presenceKey, venueCodes, now, shows = null) {
   const previous = presence.get(presenceKey);
   const venues = new Map();
   for (const venueCode of venueCodes) venues.set(venueCode, previous?.venues.get(venueCode) ?? now);
-  presence.set(presenceKey, { at: now, venues });
+  presence.set(presenceKey, { at: now, venues, shows });
 }
 
 function notShowingYet(region, movieKey, now) {
@@ -150,6 +164,48 @@ function evaluate({ region, movieName, venueCode, date, languages = [], now }) {
   return { state: CLOSED, needs: [], basis, checkedAt: Math.min(...basis.map((entry) => entry.at)), reason };
 }
 
+function byMovieView({ region, movieName, venueCode, date, languages = [], now, newerThan = 0 }) {
+  const movieKey = titleKey(movieName);
+  if (!movieKey) return null;
+  const listed = variantSets.get(key(region, movieKey, date));
+  if (!listed || now - listed.at > EVENT_MAX_AGE_MS) return null;
+  const fresh = (at) => at > newerThan && now - at <= SESSIONS_MAX_AGE_MS;
+
+  const wanted = (languages || []).map((language) => String(language).toLowerCase());
+  const missing = [];
+  const variants = [];
+  let latest = listed.at;
+  for (const code of [...new Set([...listed.codes, ...codesFor(region, movieKey, now)])].sort()) {
+    const info = codeInfo.get(code);
+    if (wanted.length > 0 && info?.EventLanguage && !wanted.includes(String(info.EventLanguage).toLowerCase())) continue;
+    const answer = presence.get(key(region, code, date));
+    if (answer && now - answer.at <= EVENT_MAX_AGE_MS) {
+      if (!answer.shows) return null;
+      if (answer.venues.has(venueCode) && !info) return null;
+    }
+    if (answer && fresh(answer.at)) {
+      latest = Math.max(latest, answer.at);
+      if (!answer.venues.has(venueCode)) continue;
+      const shows = answer.shows[venueCode];
+      if (!shows || shows.length === 0) return null;
+      variants.push({ child: info, shows });
+      continue;
+    }
+    const event = eventStates.get(key(region, code));
+    if (event && fresh(event.at) && (event.noShows || dateState(event.dates, date) === CLOSED)) {
+      latest = Math.max(latest, event.at);
+      continue;
+    }
+    missing.push(code);
+  }
+  if (missing.length === 0 && !fresh(listed.at)) missing.push([...listed.codes].sort()[0]);
+  return {
+    missing,
+    at: latest,
+    event: missing.length === 0 && variants.length > 0 ? { title: movieName, eventGroup: null, variants } : null,
+  };
+}
+
 function isStale(result, now) {
   return result.state === CLOSED && now - result.checkedAt >= EVENT_REFRESH_MS;
 }
@@ -160,20 +216,22 @@ function prune(now) {
     if (codes.size === 0) codesByTitle.delete(movieKey);
   }
   const liveCodes = new Set([...codesByTitle.values()].flatMap((codes) => [...codes.keys()]));
-  for (const code of codeLanguages.keys()) if (!liveCodes.has(code)) codeLanguages.delete(code);
-  for (const map of [regionVariants, eventStates, presence]) {
+  for (const map of [codeLanguages, codeInfo]) {
+    for (const code of map.keys()) if (!liveCodes.has(code)) map.delete(code);
+  }
+  for (const map of [regionVariants, eventStates, presence, variantSets]) {
     for (const [entryKey, entry] of map) if (now - entry.at > EVENT_MAX_AGE_MS) map.delete(entryKey);
   }
   for (const [entryKey, at] of listsFetchedAt) if (now - at > LIST_REFRESH_MS * 4) listsFetchedAt.delete(entryKey);
 }
 
 function reset() {
-  for (const map of [codesByTitle, codeLanguages, regionVariants, eventStates, presence, listsFetchedAt]) map.clear();
+  for (const map of [codesByTitle, codeLanguages, codeInfo, regionVariants, eventStates, presence, variantSets, listsFetchedAt]) map.clear();
 }
 
 module.exports = {
   OPEN, CLOSED, UNKNOWN,
-  EVENT_REFRESH_MS, EVENT_MAX_AGE_MS, LIST_REFRESH_MS, CODE_TTL_MS,
+  EVENT_REFRESH_MS, EVENT_MAX_AGE_MS, LIST_REFRESH_MS, CODE_TTL_MS, SESSIONS_MAX_AGE_MS,
   learnCode, learnFromList, learnFromVenue, listDue, markListFetched,
-  recordEvent, codesFor, notShowingYet, dateState, evaluate, isStale, prune, reset,
+  recordEvent, codesFor, notShowingYet, dateState, evaluate, byMovieView, isStale, prune, reset,
 };

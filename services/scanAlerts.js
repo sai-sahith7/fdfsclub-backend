@@ -10,6 +10,7 @@ const { toIsoDate, parseIsoDate } = require("../utils/dateOptions");
 const { BATCH_CONCURRENCY, MAX_CONSECUTIVE_FAILURES } = require("../constants/appConstants");
 
 const TAG = "ScanAlerts";
+const ACTIVE_ALERTS_WARNING = 15000;
 
 const failureCounters = new Map();
 
@@ -20,13 +21,7 @@ async function scanAlerts() {
   const now = new Date();
   const today = parseIsoDate(toIsoDate(now));
 
-  const activeAlerts = await Alert.find({
-    status: "ACTIVE",
-    expires_at: { $gt: now },
-    alert_date: { $gte: today },
-  })
-    .select(Alert.SCAN_PROJECTION)
-    .lean();
+  const activeAlerts = await Alert.findForScan(now, today);
 
   if (activeAlerts.length === 0) {
     logger.info(TAG, "No active alerts to scan");
@@ -35,6 +30,9 @@ async function scanAlerts() {
   }
 
   logger.info(TAG, `Found ${activeAlerts.length} active alerts`);
+  if (activeAlerts.length > ACTIVE_ALERTS_WARNING) {
+    logger.warn(TAG, `${activeAlerts.length} active alerts, more than ${ACTIVE_ALERTS_WARNING}: time to read them in pages`);
+  }
 
   const scanBatches = new Map();
 

@@ -5,6 +5,7 @@ const { setupTestDB, clearTestDB, teardownTestDB } = require("../setup");
 
 const Alert = require("../../models/Alert");
 const AlertNotification = require("../../models/AlertNotification");
+const { AlertNotificationDTO } = require("../../dtos/alert.dto");
 const City = require("../../models/City");
 const Movie = require("../../models/Movie");
 const Venue = require("../../models/Venue");
@@ -125,6 +126,32 @@ describe("GET /api/alerts/:alertId", () => {
     expect(res.body.data.alert._id).toBe(alert._id);
     expect(res.body.data.notifications.length).toBe(1);
     expect(res.body.data.notifications[0].channel).toBe("email");
+  });
+
+  test("notification history is the same without the seat layouts it never shows", async () => {
+    const alert = await Alert.create({
+      user_email: "test@example.com", movie: { id: 100, name: "Test" },
+      city: { name: "Test" }, alert_date: new Date(), status: "ALERTED",
+    });
+    const stored = await AlertNotification.create({
+      alert_id: alert._id, channel: "email", status: "sent", sent_at: new Date(),
+      payload: {
+        movie: "Test",
+        booking_url: "https://example.com/book",
+        seat_layout: { rows: [{ seats: Array.from({ length: 200 }, (_, i) => ({ id: i, status: "available" })) }] },
+        matches: [{
+          venue: "Prasads", showtime: "2026-12-05T19:00", screen: "AUDI 1", screen_format: "IMAX", language: "Telugu",
+          seats_available: 42, price: 250, booking_url: "https://example.com/book", source: "bookmyshow",
+          areas: [{ name: "GOLD", price: 250, available: 42 }],
+        }],
+      },
+    });
+    const full = await AlertNotification.findById(stored._id).lean();
+
+    const res = await request(app).get(`/api/alerts/${alert._id}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.notifications).toEqual([JSON.parse(JSON.stringify(AlertNotificationDTO.toResponse(full)))]);
+    expect(res.body.data.notifications[0].payload.matches[0]).toMatchObject({ venue: "Prasads", screen_format: "IMAX", price: 250, source: "bookmyshow" });
   });
 
   test("returns 404 for non-existent alert", async () => {

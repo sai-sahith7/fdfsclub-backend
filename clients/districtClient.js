@@ -40,6 +40,12 @@ function generateRequestId() {
   return crypto.randomUUID();
 }
 
+const CONTENT_NOT_FOUND = 32;
+
+function isContentNotFound(error) {
+  return error.response?.status === 400 && error.response?.data?.code === CONTENT_NOT_FOUND;
+}
+
 class DistrictClient {
   constructor() {
     this.guestToken = generateGuestToken();
@@ -195,7 +201,13 @@ class DistrictClient {
     if (frmtid) params.movieCode = frmtid;
     if (date) params.date = date;
 
-    const data = await this._get("/gw/consumer/movies/v5/movie", params);
+    let data;
+    try {
+      data = await this._get("/gw/consumer/movies/v5/movie", params);
+    } catch (error) {
+      if (isContentNotFound(error)) return { cinemas: [], dates: [] };
+      throw error;
+    }
     const showDates = data?.meta?.showDates || [];
     const pageData = data?.pageData || {};
 

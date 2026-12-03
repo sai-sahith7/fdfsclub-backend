@@ -24,7 +24,9 @@ async function retryFailedNotifications() {
       { status: "failed" },
       { status: "pending", updated_at: { $lt: new Date(now - STUCK_PENDING_MS) } },
     ],
-  });
+  })
+    .select("_id status retry_count")
+    .lean();
 
   if (candidates.length === 0) {
     logger.debug(TAG, "No notifications to retry");

@@ -362,7 +362,7 @@ function parseEventShowtimes(payload, requestedDate = null) {
   const errorCode = payload?.metadata?.error?.errorCode;
   const widgets = data.showtimeWidgets;
   if (!widgets && errorCode && /no shows/i.test(String(payload.metadata.error.message || ""))) {
-    return { noShows: true, date: null, dates: [], venues: [], variants: [], title: null };
+    return { noShows: true, date: null, dates: [], venues: [], shows: {}, variants: [], title: null };
   }
   if (!Array.isArray(widgets)) return null;
 
@@ -377,19 +377,32 @@ function parseEventShowtimes(payload, requestedDate = null) {
 
   const venues = new Map();
   const showDates = new Set();
+  const showsByDate = new Map();
+  const unreadableDates = new Set();
   for (const node of walk(widgets)) {
     if (node.type !== "venue-card" || !node.additionalData?.venueCode) continue;
+    const venueCode = String(node.additionalData.venueCode);
     for (const show of node.showtimes || []) {
-      const showDate = String(show?.additionalData?.showDateCode || "");
+      const info = show?.additionalData || {};
+      const showDate = String(info.showDateCode || "");
       if (!DATE_CODE.test(showDate)) continue;
       showDates.add(showDate);
       if (!venues.has(showDate)) venues.set(showDate, new Set());
-      venues.get(showDate).add(String(node.additionalData.venueCode));
+      venues.get(showDate).add(venueCode);
+      const venueShow = toVenueShow(info, showDate);
+      if (!venueShow) {
+        unreadableDates.add(showDate);
+        continue;
+      }
+      if (!showsByDate.has(showDate)) showsByDate.set(showDate, new Map());
+      const byVenue = showsByDate.get(showDate);
+      if (!byVenue.has(venueCode)) byVenue.set(venueCode, new Map());
+      byVenue.get(venueCode).set(venueShow.SessionId, venueShow);
     }
   }
 
   if (venues.size === 0 && dates.length > 0 && dates.every((day) => !day.open)) {
-    return { noShows: true, date: null, dates, venues: [], variants: [], title: null };
+    return { noShows: true, date: null, dates, venues: [], shows: {}, variants: [], title: null };
   }
 
   const selected = dates.find((day) => day.selected)?.code || (showDates.size === 1 ? [...showDates][0] : null);
@@ -410,9 +423,36 @@ function parseEventShowtimes(payload, requestedDate = null) {
     requestedDate,
     dates: dates.map(({ code, open }) => ({ code, open })),
     venues: selected ? [...(venues.get(selected) || [])] : [],
+    shows: unreadableDates.has(selected) ? null : showsByVenue(showsByDate.get(selected)),
     variants: [...variants.values()],
     title: data.header?.title?.text || null,
   };
+}
+
+function toVenueShow(info, showDate) {
+  const categories = info.categories || [];
+  if (!info.sessionId || !/^\d{12}$/.test(String(info.showDateTime || "")) || categories.length === 0) return null;
+  if (categories.some((category) => price(category.curPrice) == null)) return null;
+  return {
+    SessionId: String(info.sessionId),
+    ShowDateCode: showDate,
+    ShowDateTime: String(info.showDateTime),
+    CutOffDateTime: info.cutOffDateTime,
+    AvailStatus: info.availStatus,
+    ScreenName: "",
+    Categories: categories.map((category) => ({
+      PriceDesc: category.priceDesc,
+      AreaCatCode: category.areaCatCode,
+      CurPrice: category.curPrice,
+      AvailStatus: category.availStatus,
+    })),
+  };
+}
+
+function showsByVenue(byVenue) {
+  const shows = {};
+  for (const [venueCode, sessions] of byVenue || []) shows[venueCode] = [...sessions.values()];
+  return shows;
 }
 
 function toDistrictSessions(event, { cinemaId, bookingUrl }) {

@@ -78,6 +78,17 @@ alertSchema.index({ "movie.id": 1, "city.name": 1, status: 1 });
 alertSchema.index({ expires_at: 1 });
 
 const SCAN_PROJECTION = "_id user_email movie city alert_date venues filters";
+const SCAN_BATCH_SIZE = 10000;
+
+alertSchema.statics.findForScan = async function (now, today) {
+  const alerts = [];
+  const cursor = this.find({ status: "ACTIVE", expires_at: { $gt: now }, alert_date: { $gte: today } })
+    .select(SCAN_PROJECTION)
+    .lean()
+    .cursor({ batchSize: SCAN_BATCH_SIZE });
+  for await (const alert of cursor) alerts.push(alert);
+  return alerts;
+};
 
 module.exports = mongoose.model("Alert", alertSchema);
 module.exports.SCAN_PROJECTION = SCAN_PROJECTION;

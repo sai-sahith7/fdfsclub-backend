@@ -43,7 +43,7 @@ const code = (date) => iso(date).replace(/-/g, "");
 const TOMORROW = day(1);
 const DAY_AFTER = day(2);
 
-function bmsWorld({ intervalMs = null } = {}) {
+function bmsWorld({ intervalMs = null, withShows = false } = {}) {
   const variants = new Map();
   const shows = [];
   const lists = { movies: [], upcoming: [] };
@@ -71,7 +71,7 @@ function bmsWorld({ intervalMs = null } = {}) {
       });
       const title = variants.get(eventCode).title;
       const siblings = [...variants].filter(([, info]) => info.title === title).filter(([sibling]) => shows.some((show) => show.eventCode === sibling));
-      return {
+      const answer = {
         noShows: false,
         date: selected,
         requestedDate: date,
@@ -80,6 +80,13 @@ function bmsWorld({ intervalMs = null } = {}) {
         variants: siblings.length > 1 ? siblings.map(([sibling, info]) => ({ eventCode: sibling, language: info.language, format: info.dimension })) : [],
         title,
       };
+      if (withShows) {
+        answer.shows = {};
+        for (const show of mine.filter((item) => item.date === selected)) {
+          (answer.shows[show.venue] ||= []).push({ ...toShow(show), ScreenName: "" });
+        }
+      }
+      return answer;
     },
     async getVenueShowtimes(venueCode, region, date) {
       calls.venue.push({ venueCode, date });
@@ -89,18 +96,27 @@ function bmsWorld({ intervalMs = null } = {}) {
       for (const show of here) {
         const info = variants.get(show.eventCode);
         if (!byTitle.has(info.title)) byTitle.set(info.title, { title: info.title, eventGroup: null, variants: [] });
-        byTitle.get(info.title).variants.push({
-          child: { EventCode: show.eventCode, EventLanguage: info.language, EventDimension: info.dimension },
-          shows: [{
-            SessionId: `${show.eventCode}-${venueCode}-${date}`, ShowDateCode: date, ShowDateTime: `${date}1900`, CutOffDateTime: `${date}1845`,
-            AvailStatus: "3", ScreenName: "SCREEN 1", Categories: [{ PriceDesc: "GOLD", AreaCatCode: "1", CurPrice: "250.00", AvailStatus: "3" }],
-          }],
-        });
+        const title = byTitle.get(info.title);
+        let variant = title.variants.find((entry) => entry.child.EventCode === show.eventCode);
+        if (!variant) {
+          variant = { child: { EventCode: show.eventCode, EventLanguage: info.language, EventDimension: info.dimension }, shows: [] };
+          title.variants.push(variant);
+        }
+        variant.shows.push(toShow(show));
       }
       return { venue: { code: venueCode, name: venueCode }, events: [...byTitle.values()] };
     },
   };
   if (intervalMs) client.interval = () => intervalMs;
+
+  function toShow(show) {
+    const id = `${show.eventCode}-${show.venue}-${show.date}${show.time === "1900" ? "" : `-${show.time}`}`;
+    return {
+      SessionId: id, ShowDateCode: show.date, ShowDateTime: `${show.date}${show.time}`, CutOffDateTime: `${show.date}${show.time.slice(0, 2)}00`,
+      AvailStatus: show.status, ScreenName: "SCREEN 1",
+      Categories: [{ PriceDesc: "GOLD", AreaCatCode: "1", CurPrice: show.price, AvailStatus: show.status }],
+    };
+  }
 
   return {
     client,
@@ -110,8 +126,8 @@ function bmsWorld({ intervalMs = null } = {}) {
     variant(eventCode, title, language = "English", dimension = "2D") {
       variants.set(eventCode, { title, language, dimension });
     },
-    open(eventCode, venue, date) {
-      shows.push({ eventCode, venue, date: code(date) });
+    open(eventCode, venue, date, { time = "1900", price = "250.00", status = "3" } = {}) {
+      shows.push({ eventCode, venue, date: code(date), time, price, status });
     },
     clearCalls() {
       calls.byMovie.length = 0;
@@ -599,5 +615,220 @@ describe("never hiding a theatre by mistake", () => {
     expect(result.requests).toBeLessThanOrEqual(15);
     expect(result.byMovieRequests + result.listRequests).toBeLessThanOrEqual(10);
     expect(now - 1_900_000_000_000).toBeLessThanOrEqual(5 * MIN + 20_000);
+  });
+});
+
+describe("answering theatres from by-movie data", () => {
+  const openEverywhere = (world, options) => THEATRES.forEach((theatre) => world.open("ET1", theatre, TOMORROW, options));
+
+  test("one theatre is fetched to learn the variant's format, then the rest are settled from the by-movie answer", async () => {
+    await seed({ alerts: [{ filters: { price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    openEverywhere(world);
+    const result = await runner(world).cycle();
+
+    expect(world.calls.venue).toHaveLength(1);
+    expect(result).toMatchObject({ answered: 3, checked: 4, matches: 0 });
+  });
+
+  test("open theatres with nothing that fits are re-checked with one by-movie request instead of one per theatre", async () => {
+    const [alert] = await seed({ alerts: [{ filters: { price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    openEverywhere(world);
+    const run = runner(world);
+    await run.cycle();
+
+    for (let i = 0; i < 2; i++) {
+      world.clearCalls();
+      clearCache();
+      run.advance(5 * MIN);
+      await run.cycle();
+      expect(world.calls.venue).toEqual([]);
+    }
+
+    world.clearCalls();
+    clearCache();
+    run.advance(5 * MIN);
+    const result = await run.cycle();
+    expect(world.calls.venue).toEqual([]);
+    expect(world.calls.byMovie).toEqual([{ eventCode: "ET1", date: code(TOMORROW) }]);
+    expect(result).toMatchObject({ answered: 4, checked: 4, venueRequests: 0, byMovieRequests: 1, matches: 0 });
+    expect(await notified(alert)).toBe(0);
+  });
+
+  test("a show that fits found in by-movie data is confirmed from the theatre itself and notified with its details", async () => {
+    const [alert] = await seed({ alerts: [{ filters: { price_max: 300 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    openEverywhere(world, { price: "400.00" });
+    const run = runner(world);
+    await run.cycle();
+    expect(await notified(alert)).toBe(0);
+
+    world.open("ET1", "BBBB", TOMORROW, { time: "2130", price: "250.00" });
+    world.clearCalls();
+    clearCache();
+    run.advance(15 * MIN);
+    const result = await run.cycle();
+
+    expect(world.calls.byMovie).toEqual([{ eventCode: "ET1", date: code(TOMORROW) }]);
+    expect(world.calls.venue).toEqual([{ venueCode: "BBBB", date: code(TOMORROW) }]);
+    expect(result).toMatchObject({ matches: 1, answered: 3 });
+    const notification = await AlertNotification.findOne({ alert_id: alert._id }).lean();
+    expect(notification.payload.matches).toHaveLength(1);
+    expect(notification.payload.matches[0]).toMatchObject({ venue: "BBBB", screen: "SCREEN 1", screen_format: "2D", language: "English", price: 250, source: "bookmyshow" });
+  });
+
+  test("theatres that open later are settled from the by-movie answer that listed them", async () => {
+    const [alert] = await seed({ alerts: [{ filters: { price_max: 300 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    world.open("ET1", "AAAA", TOMORROW, { price: "400.00" });
+    const run = runner(world);
+    await run.cycle();
+    expect(world.calls.venue).toEqual([{ venueCode: "AAAA", date: code(TOMORROW) }]);
+
+    ["BBBB", "CCCC", "PRHN"].forEach((theatre) => world.open("ET1", theatre, TOMORROW, { price: "400.00" }));
+    world.clearCalls();
+    clearCache();
+    run.advance(availability.EVENT_REFRESH_MS);
+    const result = await run.cycle();
+    expect(world.calls.byMovie).toHaveLength(1);
+    expect(world.calls.venue).toEqual([]);
+    expect(result).toMatchObject({ answered: 4, matches: 0 });
+    expect(await notified(alert)).toBe(0);
+  });
+
+  test("a later theatre with a show that fits is still fetched and notified in the cycle it opens", async () => {
+    const [alert] = await seed({ alerts: [{ filters: { price_max: 300 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    world.open("ET1", "AAAA", TOMORROW, { price: "400.00" });
+    const run = runner(world);
+    await run.cycle();
+
+    world.open("ET1", "CCCC", TOMORROW, { price: "400.00" });
+    world.open("ET1", "PRHN", TOMORROW, { price: "200.00" });
+    world.clearCalls();
+    clearCache();
+    run.advance(availability.EVENT_REFRESH_MS);
+    const result = await run.cycle();
+    expect(world.calls.venue).toEqual([{ venueCode: "PRHN", date: code(TOMORROW) }]);
+    expect(result).toMatchObject({ matches: 1 });
+    const notification = await AlertNotification.findOne({ alert_id: alert._id }).lean();
+    expect(notification.payload.matches[0]).toMatchObject({ venue: "PRHN", price: 200, screen: "SCREEN 1" });
+  });
+
+  test("a language filter only waits on variants in that language", async () => {
+    const [alert] = await seed({ alerts: [{ filters: { languages: ["Telugu"], price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise", "English");
+    world.variant("ET2", "The Paradise", "Telugu");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }, { eventCode: "ET2", title: "The Paradise" }];
+    THEATRES.forEach((theatre) => {
+      world.open("ET1", theatre, TOMORROW);
+      world.open("ET2", theatre, TOMORROW);
+    });
+    const run = runner(world);
+    await run.cycle();
+
+    world.clearCalls();
+    clearCache();
+    run.advance(15 * MIN);
+    const result = await run.cycle();
+    expect(world.calls.venue).toEqual([]);
+    expect(world.calls.byMovie).toEqual([{ eventCode: "ET2", date: code(TOMORROW) }]);
+    expect(result).toMatchObject({ answered: 4, matches: 0 });
+    expect(await notified(alert)).toBe(0);
+  });
+
+  test("when one theatre is due, it is fetched directly since a by-movie request would not save anything", async () => {
+    await seed({ alerts: [{ theatres: ["PRHN"], filters: { price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    world.open("ET1", "PRHN", TOMORROW);
+    const run = runner(world);
+    await run.cycle();
+
+    world.clearCalls();
+    clearCache();
+    run.advance(15 * MIN);
+    await run.cycle();
+    expect(world.calls.venue).toEqual([{ venueCode: "PRHN", date: code(TOMORROW) }]);
+  });
+
+  test("a failed by-movie re-check falls back to fetching the theatres in the same cycle", async () => {
+    await seed({ alerts: [{ filters: { price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    openEverywhere(world);
+    const run = runner(world);
+    await run.cycle();
+
+    world.faults.byMovie = () => { throw new Error("boom"); };
+    world.clearCalls();
+    clearCache();
+    run.advance(15 * MIN);
+    const result = await run.cycle();
+    expect(world.calls.byMovie).toHaveLength(1);
+    expect(world.calls.venue).toHaveLength(4);
+    expect(result).toMatchObject({ answered: 0, checked: 4 });
+  });
+});
+
+describe("theatres answered from by-movie data are still fetched directly", () => {
+  test("an open theatre settled from by-movie data is still fetched directly once an hour", async () => {
+    await seed({ alerts: [{ filters: { price_max: 100 } }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }];
+    THEATRES.forEach((theatre) => world.open("ET1", theatre, TOMORROW));
+    const run = runner(world);
+    await run.cycle();
+
+    const fetched = new Set();
+    for (let minutes = 5; minutes <= 65; minutes += 5) {
+      world.clearCalls();
+      clearCache();
+      run.advance(5 * MIN);
+      await run.cycle();
+      world.calls.venue.forEach((call) => fetched.add(call.venueCode));
+    }
+    expect([...fetched].sort()).toEqual([...THEATRES].sort());
+  });
+
+  test("an alert for a movie the by-movie data misses at an open theatre is caught by the hourly direct check", async () => {
+    const [, other] = await seed({ alerts: [{ filters: { price_max: 100 } }, { movie: "Other Film", movieId: 999, theatres: ["PRHN"] }] });
+    const world = bmsWorld({ withShows: true });
+    world.variant("ET1", "The Paradise");
+    world.variant("ET7", "Other Film");
+    world.lists.movies = [{ eventCode: "ET1", title: "The Paradise" }, { eventCode: "ET7", title: "Other Film" }];
+    THEATRES.forEach((theatre) => world.open("ET1", theatre, TOMORROW));
+    const getEventShowtimes = world.client.getEventShowtimes;
+    world.client.getEventShowtimes = async (eventCode, region, date) => {
+      const answer = await getEventShowtimes(eventCode, region, date);
+      if (eventCode !== "ET7" || answer.noShows) return answer;
+      return { ...answer, venues: answer.venues.filter((venue) => venue !== "PRHN"), shows: Object.fromEntries(Object.entries(answer.shows || {}).filter(([venue]) => venue !== "PRHN")) };
+    };
+    const run = runner(world);
+    await run.cycle();
+    world.open("ET7", "PRHN", TOMORROW);
+    world.open("ET7", "AAAA", TOMORROW);
+
+    for (let minutes = 5; minutes <= 65 && (await notified(other)) === 0; minutes += 5) {
+      clearCache();
+      run.advance(5 * MIN);
+      await run.cycle();
+    }
+    expect(await notified(other)).toBe(1);
   });
 });
