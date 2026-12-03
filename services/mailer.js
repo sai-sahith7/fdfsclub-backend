@@ -9,6 +9,7 @@ const REDIS_TIMEOUT_MS = 1500;
 const FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
 const DAY_TTL_SECONDS = 2 * 24 * 3600;
 const MONTH_TTL_SECONDS = 32 * 24 * 3600;
+const RESET_BUFFER_MS = 5 * 3600 * 1000;
 
 const RESERVE_SCRIPT = `
 local day = redis.call("INCR", KEYS[1])
@@ -17,12 +18,21 @@ if redis.call("TTL", KEYS[1]) < 0 then redis.call("EXPIRE", KEYS[1], ARGV[3]) en
 if redis.call("TTL", KEYS[2]) < 0 then redis.call("EXPIRE", KEYS[2], ARGV[4]) end
 local dailyLimit = tonumber(ARGV[1])
 local monthlyLimit = tonumber(ARGV[2])
-if (dailyLimit > 0 and day > dailyLimit) or (monthlyLimit > 0 and month > monthlyLimit) then
+local previous = 0
+if ARGV[5] == "1" then previous = tonumber(redis.call("GET", KEYS[3]) or "0") end
+if (dailyLimit > 0 and day + previous > dailyLimit) or (monthlyLimit > 0 and month > monthlyLimit) then
   redis.call("DECR", KEYS[1])
   redis.call("DECR", KEYS[2])
   return 0
 end
 return day
+`;
+
+const RECORD_SCRIPT = `
+for _, key in ipairs(KEYS) do
+  if redis.call("EXISTS", key) == 1 then redis.call("INCR", key) end
+end
+return 1
 `;
 
 let providers = null;
@@ -100,10 +110,15 @@ function periods(now) {
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth();
   const day = now.getUTCDate();
+  const dayStart = new Date(Date.UTC(year, month, day));
+  const previousDayStart = new Date(Date.UTC(year, month, day - 1));
   return {
     dayKey: now.toISOString().slice(0, 10),
+    previousDayKey: previousDayStart.toISOString().slice(0, 10),
     monthKey: now.toISOString().slice(0, 7),
-    dayStart: new Date(Date.UTC(year, month, day)),
+    inResetBuffer: now - dayStart < RESET_BUFFER_MS,
+    previousDayStart,
+    dayStart,
     dayEnd: new Date(Date.UTC(year, month, day + 1)),
     monthStart: new Date(Date.UTC(year, month, 1)),
     monthEnd: new Date(Date.UTC(year, month + 1, 1)),
@@ -136,8 +151,12 @@ async function withTimeout(promise) {
 
 async function reserveInRedis(redis, provider, now) {
   const period = periods(now);
-  const keys = [`mail:sent:${provider.name}:${period.dayKey}`, `mail:sent:${provider.name}:${period.monthKey}`];
-  const [day, month] = await withTimeout(redis.mget(...keys));
+  const keys = [
+    `mail:sent:${provider.name}:${period.dayKey}`,
+    `mail:sent:${provider.name}:${period.monthKey}`,
+    `mail:sent:${provider.name}:${period.previousDayKey}`,
+  ];
+  const [day, month, previousDay] = await withTimeout(redis.mget(...keys));
   if (day == null) {
     const count = await sentByProvider(provider, period.dayStart, period.dayEnd);
     await withTimeout(redis.set(keys[0], count, { nx: true, ex: DAY_TTL_SECONDS }));
@@ -148,15 +167,20 @@ async function reserveInRedis(redis, provider, now) {
     await withTimeout(redis.set(keys[1], count, { nx: true, ex: MONTH_TTL_SECONDS }));
     logger.info(TAG, `${provider.name} count for ${period.monthKey} was not in Redis, restored ${count} from notifications`);
   }
+  if (period.inResetBuffer && provider.dailyLimit > 0 && previousDay == null) {
+    const count = await sentByProvider(provider, period.previousDayStart, period.dayStart);
+    await withTimeout(redis.set(keys[2], count, { nx: true, ex: DAY_TTL_SECONDS }));
+    logger.info(TAG, `${provider.name} count for ${period.previousDayKey} was not in Redis, restored ${count} from notifications`);
+  }
   const sentToday = Number(await withTimeout(redis.eval(
     RESERVE_SCRIPT,
     keys,
-    [String(provider.dailyLimit), String(provider.monthlyLimit), String(DAY_TTL_SECONDS), String(MONTH_TTL_SECONDS)]
+    [String(provider.dailyLimit), String(provider.monthlyLimit), String(DAY_TTL_SECONDS), String(MONTH_TTL_SECONDS), period.inResetBuffer ? "1" : "0"]
   )));
   if (sentToday === 0) return null;
   return {
     sentToday,
-    release: () => withTimeout(Promise.all(keys.map((key) => redis.decr(key)))).catch((error) =>
+    release: () => withTimeout(Promise.all(keys.slice(0, 2).map((key) => redis.decr(key)))).catch((error) =>
       logger.warn(TAG, `Could not give back a ${provider.name} mail count`, error.message)
     ),
   };
@@ -174,20 +198,30 @@ async function reserveFromNotifications(provider, now) {
   };
   let day;
   let month;
+  let previousDay = 0;
   try {
-    [day, month] = await Promise.all([
+    [day, month, previousDay] = await Promise.all([
       sentByProvider(provider, period.dayStart, period.dayEnd),
       sentByProvider(provider, period.monthStart, period.monthEnd),
+      period.inResetBuffer && provider.dailyLimit > 0 ? sentByProvider(provider, period.previousDayStart, period.dayStart) : 0,
     ]);
   } catch (error) {
     done();
     throw error;
   }
-  if ((provider.dailyLimit > 0 && day + pending >= provider.dailyLimit) || (provider.monthlyLimit > 0 && month + pending >= provider.monthlyLimit)) {
+  if ((provider.dailyLimit > 0 && previousDay + day + pending >= provider.dailyLimit) || (provider.monthlyLimit > 0 && month + pending >= provider.monthlyLimit)) {
     done();
     return null;
   }
   return { sentToday: day + pending + 1, release: async () => done(), settle: done };
+}
+
+function recordInRedis(redis, provider, now) {
+  const period = periods(now);
+  const keys = [`mail:sent:${provider.name}:${period.dayKey}`, `mail:sent:${provider.name}:${period.monthKey}`];
+  return withTimeout(redis.eval(RECORD_SCRIPT, keys, [])).catch((error) =>
+    logger.warn(TAG, `Could not add a ${provider.name} mail to the Redis count`, error.message)
+  );
 }
 
 async function reserve(provider, now) {
@@ -200,7 +234,9 @@ async function reserve(provider, now) {
       logger.warn(TAG, `Mail counts unavailable in Redis, counting ${provider.name} from notifications`, error.message);
     }
   }
-  return reserveFromNotifications(provider, now);
+  const slot = await reserveFromNotifications(provider, now);
+  if (slot && redis) slot.record = () => recordInRedis(redis, provider, now);
+  return slot;
 }
 
 function inPriorityOrder() {
@@ -210,8 +246,7 @@ function inPriorityOrder() {
   return [...ready, ...all.filter((provider) => !ready.includes(provider))];
 }
 
-async function sendMail(message) {
-  const now = new Date();
+async function sendMail(message, { now = new Date() } = {}) {
   const failures = [];
   for (const provider of inPriorityOrder()) {
     let slot;
@@ -226,6 +261,7 @@ async function sendMail(message) {
     try {
       await transportFor(provider).sendMail({ from: provider.from, ...message });
       cooldownUntil.delete(provider.name);
+      if (slot.record) await slot.record();
       if (slot.settle) setTimeout(slot.settle, 60 * 1000).unref();
       const usage = slot.sentToday == null ? "" : ` (${slot.sentToday}/${provider.dailyLimit || "∞"} today)`;
       logger.info(TAG, `Sent mail to ${message.to} via ${provider.name}${usage}`);
