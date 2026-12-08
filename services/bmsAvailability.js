@@ -1,4 +1,5 @@
 const { titleKey } = require("./bmsShowtimes");
+const { formatMatches } = require("../utils/screenFormat");
 
 const OPEN = "open";
 const CLOSED = "closed";
@@ -13,6 +14,7 @@ const SESSIONS_MAX_AGE_MS = 3 * 60 * 1000;
 const codesByTitle = new Map();
 const codeLanguages = new Map();
 const codeInfo = new Map();
+const theatreFormats = new Map();
 const variantSets = new Map();
 const regionVariants = new Map();
 const eventStates = new Map();
@@ -39,6 +41,7 @@ function learnFromVenue(showtimes, now) {
       learnCode(event.title, child?.EventCode, now, child?.EventLanguage);
       if (/^ET\d+$/.test(String(child?.EventCode || ""))) {
         codeInfo.set(String(child.EventCode), { EventCode: child.EventCode, EventLanguage: child.EventLanguage, EventDimension: child.EventDimension });
+        theatreFormats.set(String(child.EventCode), child.EventDimension);
       }
     }
   }
@@ -63,14 +66,17 @@ function recordEvent(region, movieKey, eventCode, requestedDate, parsed, now) {
     const codes = new Set(parsed.variants.map((variant) => variant.eventCode));
     codes.add(eventCode);
     for (const variant of parsed.variants) {
-      if (movieKey) learnCode(movieKey, variant.eventCode, now);
-      if (parsed.title) learnCode(parsed.title, variant.eventCode, now);
+      if (movieKey) learnCode(movieKey, variant.eventCode, now, variant.language);
+      if (parsed.title) learnCode(parsed.title, variant.eventCode, now, variant.language);
+      if (variant.language && variant.format && !codeInfo.has(variant.eventCode)) {
+        codeInfo.set(variant.eventCode, { EventCode: variant.eventCode, EventLanguage: variant.language, EventDimension: variant.format });
+      }
     }
     if (movieKey) regionVariants.set(key(region, movieKey), { at: now, codes });
   }
 
   if (parsed.date) {
-    setPresence(key(region, eventCode, parsed.date), parsed.venues, now, parsed.shows);
+    setPresence(key(region, eventCode, parsed.date), parsed.venues, now, parsed.shows, parsed.unreadable);
     if (movieKey) {
       const codes = parsed.variants.length > 0 ? parsed.variants.map((variant) => variant.eventCode) : [eventCode];
       variantSets.set(key(region, movieKey, parsed.date), { at: now, codes: new Set([...codes, eventCode]) });
@@ -82,11 +88,11 @@ function recordEvent(region, movieKey, eventCode, requestedDate, parsed, now) {
   }
 }
 
-function setPresence(presenceKey, venueCodes, now, shows = null) {
+function setPresence(presenceKey, venueCodes, now, shows = null, unreadable = []) {
   const previous = presence.get(presenceKey);
   const venues = new Map();
   for (const venueCode of venueCodes) venues.set(venueCode, previous?.venues.get(venueCode) ?? now);
-  presence.set(presenceKey, { at: now, venues, shows });
+  presence.set(presenceKey, { at: now, venues, shows, unreadable: new Set(unreadable || []) });
 }
 
 function notShowingYet(region, movieKey, now) {
@@ -115,30 +121,38 @@ function dateState(dates, date) {
   return UNKNOWN;
 }
 
-function evaluate({ region, movieName, venueCode, date, languages = [], now }) {
+function accepter(languages, formats) {
+  const wanted = (languages || []).map((language) => String(language).toLowerCase());
+  return (code) => {
+    const language = codeLanguages.get(code) || codeInfo.get(code)?.EventLanguage;
+    if (wanted.length > 0 && language && !wanted.includes(String(language).toLowerCase())) return false;
+    const dimension = theatreFormats.get(code);
+    return !dimension || formatMatches(formats, dimension);
+  };
+}
+
+function evaluate({ region, movieName, venueCode, date, languages = [], formats = [], now }) {
   const movieKey = titleKey(movieName);
   if (!movieKey) return { state: UNKNOWN, needs: [], basis: [], reason: "no title" };
   const codes = codesFor(region, movieKey, now);
   if (codes.length === 0) return { state: UNKNOWN, needs: [], basis: [], reason: "movie code unknown" };
 
-  const wanted = (languages || []).map((language) => String(language).toLowerCase());
-  const accepts = (code) => {
-    const language = codeLanguages.get(code);
-    return wanted.length === 0 || !language || wanted.includes(language.toLowerCase());
-  };
+  const accepts = accepter(languages, formats);
 
   const needs = [];
   const basis = [];
   let reason = "not at this theatre";
   let discovery = null;
+  let siblingsKnown = false;
+  const others = [];
   for (const code of codes) {
     const event = eventStates.get(key(region, code));
     const eventFresh = event && now - event.at <= EVENT_MAX_AGE_MS;
     if (!accepts(code)) {
-      if (eventFresh) basis.push({ code, date: null, at: event.at });
-      else discovery = discovery || code;
+      others.push({ code, event: eventFresh ? event : null });
       continue;
     }
+    if (eventFresh && !event.noShows) siblingsKnown = true;
     const answer = presence.get(key(region, code, date));
     if (answer && now - answer.at <= EVENT_MAX_AGE_MS) {
       if (answer.venues.has(venueCode)) return { state: OPEN, needs: [], basis: [], openedAt: answer.venues.get(venueCode) };
@@ -157,6 +171,11 @@ function evaluate({ region, movieName, venueCode, date, languages = [], now }) {
     }
     needs.push(code);
   }
+  if (!siblingsKnown && others.length > 0) {
+    const fresh = others.filter((other) => other.event).sort((a, b) => b.event.at - a.event.at)[0];
+    if (fresh) basis.push({ code: fresh.code, date: null, at: fresh.event.at });
+    else discovery = others[0].code;
+  }
   if (needs.length > 0) return { state: UNKNOWN, needs, basis, reason: "needs a by-movie check" };
   if (basis.length === 0 || discovery) {
     return { state: UNKNOWN, needs: discovery ? [discovery] : [], basis, reason: "language not open yet" };
@@ -164,31 +183,35 @@ function evaluate({ region, movieName, venueCode, date, languages = [], now }) {
   return { state: CLOSED, needs: [], basis, checkedAt: Math.min(...basis.map((entry) => entry.at)), reason };
 }
 
-function byMovieView({ region, movieName, venueCode, date, languages = [], now, newerThan = 0 }) {
+function byMovieView({ region, movieName, venueCode, date, languages = [], formats = [], now, newerThan = 0, lenient = false }) {
   const movieKey = titleKey(movieName);
   if (!movieKey) return null;
   const listed = variantSets.get(key(region, movieKey, date));
   if (!listed || now - listed.at > EVENT_MAX_AGE_MS) return null;
   const fresh = (at) => at > newerThan && now - at <= SESSIONS_MAX_AGE_MS;
 
-  const wanted = (languages || []).map((language) => String(language).toLowerCase());
+  const accepts = accepter(languages, formats);
   const missing = [];
   const variants = [];
   let latest = listed.at;
   for (const code of [...new Set([...listed.codes, ...codesFor(region, movieKey, now)])].sort()) {
     const info = codeInfo.get(code);
-    if (wanted.length > 0 && info?.EventLanguage && !wanted.includes(String(info.EventLanguage).toLowerCase())) continue;
+    if (!accepts(code)) continue;
     const answer = presence.get(key(region, code, date));
     if (answer && now - answer.at <= EVENT_MAX_AGE_MS) {
-      if (!answer.shows) return null;
-      if (answer.venues.has(venueCode) && !info) return null;
+      if ((!answer.shows || answer.unreadable.has(venueCode)) && fresh(answer.at)) {
+        if (!lenient) return null;
+        missing.push(code);
+        continue;
+      }
+      if (answer.venues.has(venueCode) && !info && !lenient) return null;
     }
     if (answer && fresh(answer.at)) {
       latest = Math.max(latest, answer.at);
       if (!answer.venues.has(venueCode)) continue;
       const shows = answer.shows[venueCode];
       if (!shows || shows.length === 0) return null;
-      variants.push({ child: info, shows });
+      variants.push({ child: info || { EventCode: code, EventLanguage: codeLanguages.get(code) || "", EventDimension: "" }, shows });
       continue;
     }
     const event = eventStates.get(key(region, code));
@@ -199,11 +222,8 @@ function byMovieView({ region, movieName, venueCode, date, languages = [], now, 
     missing.push(code);
   }
   if (missing.length === 0 && !fresh(listed.at)) missing.push([...listed.codes].sort()[0]);
-  return {
-    missing,
-    at: latest,
-    event: missing.length === 0 && variants.length > 0 ? { title: movieName, eventGroup: null, variants } : null,
-  };
+  const event = variants.length > 0 ? { title: movieName, eventGroup: null, variants } : null;
+  return { missing, at: latest, event: missing.length === 0 ? event : null, found: event };
 }
 
 function isStale(result, now) {
@@ -216,7 +236,7 @@ function prune(now) {
     if (codes.size === 0) codesByTitle.delete(movieKey);
   }
   const liveCodes = new Set([...codesByTitle.values()].flatMap((codes) => [...codes.keys()]));
-  for (const map of [codeLanguages, codeInfo]) {
+  for (const map of [codeLanguages, codeInfo, theatreFormats]) {
     for (const code of map.keys()) if (!liveCodes.has(code)) map.delete(code);
   }
   for (const map of [regionVariants, eventStates, presence, variantSets]) {
@@ -226,7 +246,7 @@ function prune(now) {
 }
 
 function reset() {
-  for (const map of [codesByTitle, codeLanguages, codeInfo, regionVariants, eventStates, presence, variantSets, listsFetchedAt]) map.clear();
+  for (const map of [codesByTitle, codeLanguages, codeInfo, theatreFormats, regionVariants, eventStates, presence, variantSets, listsFetchedAt]) map.clear();
 }
 
 module.exports = {

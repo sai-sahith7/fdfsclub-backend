@@ -4,11 +4,17 @@ const User = require("../models/User");
 const City = require("../models/City");
 const logger = require("../utils/logger");
 const districtClient = require("../clients/districtClient");
+const bmsClient = require("../clients/bmsClient");
+const { BmsRateLimitError, toDistrictSeatLayout } = require("../clients/bmsClient");
 const { buildMovieUrl } = require("../utils/districtLink");
 const { renderAlertEmail, renderAlertText, buildAlertSubject } = require("../renderers/emailTemplate");
 const { sendMail } = require("./mailer");
 
 const TAG = "NotificationSender";
+const BMS_SEAT_LAYOUT_TTL_MS = 60 * 1000;
+const BMS_SEAT_LAYOUT_DENIED_MS = 30 * 60 * 1000;
+const bmsSeatLayouts = new Map();
+let bmsSeatLayoutsDeniedUntil = 0;
 
 async function sendNotification(alert, matches) {
   if (!matches || matches.length === 0) return;
@@ -52,6 +58,12 @@ async function sendNotification(alert, matches) {
       });
     } catch (error) {
       logger.error(TAG, `Failed to fetch seat layout for session ${session.sessionId}`, error.message);
+    }
+  } else if (matches[0].cinema.venueCode) {
+    try {
+      seatLayout = await bmsSeatLayout(matches[0].cinema.venueCode, session.sessionId);
+    } catch (error) {
+      logger.error(TAG, `Failed to fetch BookMyShow seat layout for session ${session.sessionId}`, error.message);
     }
   }
 
@@ -132,6 +144,24 @@ async function sendNotification(alert, matches) {
       logger.error(TAG, `Failed to send ${notification.channel} notification ${notification._id}`, error.message);
     }
   }
+}
+
+async function bmsSeatLayout(venueCode, sessionId) {
+  const cacheKey = `${venueCode}|${sessionId}`;
+  const cached = bmsSeatLayouts.get(cacheKey);
+  if (cached && Date.now() - cached.at < BMS_SEAT_LAYOUT_TTL_MS) return cached.layout;
+  if (Date.now() < bmsSeatLayoutsDeniedUntil) throw new Error("BookMyShow seat layouts are denied for now");
+  let layout;
+  try {
+    layout = toDistrictSeatLayout(await bmsClient.getSeatLayout(venueCode, sessionId));
+    bmsSeatLayoutsDeniedUntil = 0;
+  } catch (error) {
+    if (!(error instanceof BmsRateLimitError)) bmsSeatLayoutsDeniedUntil = Date.now() + BMS_SEAT_LAYOUT_DENIED_MS;
+    throw error;
+  }
+  for (const [key, entry] of bmsSeatLayouts) if (Date.now() - entry.at >= BMS_SEAT_LAYOUT_TTL_MS) bmsSeatLayouts.delete(key);
+  bmsSeatLayouts.set(cacheKey, { at: Date.now(), layout });
+  return layout;
 }
 
 async function dispatchNotification(notification, user, alert) {

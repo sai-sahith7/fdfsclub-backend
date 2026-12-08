@@ -19,6 +19,7 @@ jest.mock("../../clients/bmsClient", () => {
   return {
     ...actual,
     getVenueShowtimes: jest.fn(),
+    getSeatLayout: jest.fn().mockResolvedValue({ soldOut: false, areas: [], rows: [] }),
     isPaused: jest.fn().mockReturnValue(false),
     usage: jest.fn().mockReturnValue({ sentToday: 0, dailyCap: 5000 }),
   };

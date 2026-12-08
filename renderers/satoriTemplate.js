@@ -37,6 +37,10 @@ function renderSatoriSeatMap(payload) {
 
   const firstMatch = matches && matches.length > 0 ? matches[0] : null;
   const showtime = firstMatch ? formatShowtime(firstMatch.showtime) : '';
+  const widestRow = Math.max(1, ...seat_layout.flatMap((area) => Object.values(area.rows || {}).map((seats) => seats.length)));
+  const seatPitch = Math.min(20, Math.floor(496 / widestRow));
+  const seatGap = seatPitch >= 16 ? 4 : seatPitch >= 8 ? 2 : 1;
+  const seatSize = Math.max(2, seatPitch - seatGap - 2);
 
   const areasHtml = seat_layout.map((area) => {
     let areaHtml = `
@@ -53,13 +57,13 @@ function renderSatoriSeatMap(payload) {
       areaHtml += `
           <div style="display: flex; flex-direction: row; align-items: center;">
             <div style="font-size: 10px; font-weight: 600; color: ${COLOR_PALETTE.textDim}; width: 16px; text-align: right; margin-right: 6px; display: flex; justify-content: flex-end;">${escapeHtml(rowLabel)}</div>
-            <div style="display: flex; flex-direction: row; gap: 4px;">
+            <div style="display: flex; flex-direction: row; gap: ${seatGap}px;">
       `;
       for (const seat of seats) {
         const isAvailable    = seat.status === '0';
         const backgroundColor = isAvailable ? COLOR_PALETTE.available : COLOR_PALETTE.booked;
         const borderColor     = isAvailable ? COLOR_PALETTE.availBorder : COLOR_PALETTE.bookedBorder;
-        areaHtml += `<div style="display: flex; width: 14px; height: 14px; background-color: ${backgroundColor}; border: 1px solid ${borderColor}; border-radius: 2px;"></div>`;
+        areaHtml += `<div style="display: flex; width: ${seatSize}px; height: ${seatSize}px; background-color: ${backgroundColor}; border: 1px solid ${borderColor}; border-radius: 2px;"></div>`;
       }
       areaHtml += `</div></div>`;
     }
@@ -79,8 +83,8 @@ function renderSatoriSeatMap(payload) {
           <div style="display: flex; font-size: 10px; font-weight: 600; color: ${COLOR_PALETTE.accent}; letter-spacing: 1.5px; text-transform: uppercase; margin-bottom: 4px;">SEAT MAP</div>
           <div style="display: flex; flex-direction: row; align-items: center;">
             <div style="display: flex; font-size: 16px; font-weight: 600; color: ${COLOR_PALETTE.textPrimary};">${escapeHtml(firstMatch?.venue)}</div>
-            <div style="display: flex; font-size: 16px; color: ${COLOR_PALETTE.textMuted}; margin: 0 6px;">•</div>
-            <div style="display: flex; font-size: 14px; color: ${COLOR_PALETTE.textTertiary};">${escapeHtml(firstMatch?.screen)}</div>
+            ${firstMatch?.screen ? `<div style="display: flex; font-size: 16px; color: ${COLOR_PALETTE.textMuted}; margin: 0 6px;">•</div>
+            <div style="display: flex; font-size: 14px; color: ${COLOR_PALETTE.textTertiary};">${escapeHtml(firstMatch.screen)}</div>` : ''}
           </div>
           <div style="display: flex; font-size: 13px; color: ${COLOR_PALETTE.textMuted}; margin-top: 4px;">${escapeHtml(sessionMeta)}</div>
         </div>

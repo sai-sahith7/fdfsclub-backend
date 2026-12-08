@@ -43,6 +43,7 @@ function toCinema({ venue, region, dateCode, movie, showtimes }) {
   return {
     source: "bookmyshow",
     cinemaId: venue._id,
+    venueCode: venue.bms_venue_code,
     name: venue.name,
     address: venue.address || "",
     providerId: null,

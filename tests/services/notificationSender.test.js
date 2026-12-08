@@ -12,6 +12,11 @@ jest.mock("nodemailer", () => ({
   }),
 }));
 jest.mock("../../clients/districtClient");
+jest.mock("../../clients/bmsClient", () => {
+  const actual = jest.requireActual("../../clients/bmsClient");
+  return { ...actual, getSeatLayout: jest.fn() };
+});
+const bmsClient = require("../../clients/bmsClient");
 districtClient.getSeatLayout.mockResolvedValue([
   { areaName: "Executive", rows: {}, availableCount: 10, totalCount: 100 }
 ]);
@@ -233,6 +238,104 @@ describe("sendNotification", () => {
     const notification = await AlertNotification.findOne({ alert_id: alert._id });
     expect(notification.payload.booking_url).toBe(bmsSession.bookingUrl);
     expect(districtClient.pageExists).not.toHaveBeenCalled();
+  });
+
+  test("a BookMyShow match carries the theatre's seat map, drawn like District's", async () => {
+    await createTestUser();
+    const alert = await createTestAlert();
+    districtClient.getSeatLayout.mockClear();
+    bmsClient.getSeatLayout.mockResolvedValueOnce({
+      soldOut: false,
+      areas: [{ code: "0001", name: "GOLD", available: 1, total: 2 }],
+      rows: [{ label: "A", seats: [{ number: "1", area: "0001", status: "available" }, { number: "2", area: "0001", status: "sold" }] }],
+    });
+    const cinema = { ...MOCK_CINEMA, venueCode: "PRHN" };
+    const bmsSession = { ...MOCK_SESSION, sessionId: "12820", source: "bookmyshow", bookingUrl: "https://in.bookmyshow.com/x" };
+
+    await sendNotification(alert, [{ cinema, session: bmsSession }]);
+
+    expect(bmsClient.getSeatLayout).toHaveBeenCalledWith("PRHN", "12820");
+    expect(districtClient.getSeatLayout).not.toHaveBeenCalled();
+    const notification = await AlertNotification.findOne({ alert_id: alert._id });
+    expect(notification.payload.seat_layout).toEqual([{
+      areaName: "GOLD", areaCode: "0001", availableCount: 1, totalCount: 2,
+      rows: { A: [{ row: "A", seatNumber: "1", displayNumber: "1", status: "0" }, { row: "A", seatNumber: "2", displayNumber: "2", status: "1" }] },
+    }]);
+  });
+
+  test("alerts for the same BookMyShow show within a minute share one seat map request", async () => {
+    await createTestUser();
+    const first = await createTestAlert();
+    const second = await createTestAlert({ movie: { id: 101, name: "Test Movie" } });
+    bmsClient.getSeatLayout.mockClear();
+    bmsClient.getSeatLayout.mockResolvedValue({ soldOut: false, areas: [{ code: "1", name: "GOLD" }], rows: [{ label: "A", seats: [{ number: "1", area: "1", status: "available" }] }] });
+    const match = { cinema: { ...MOCK_CINEMA, venueCode: "AAAA" }, session: { ...MOCK_SESSION, sessionId: "777", source: "bookmyshow", bookingUrl: "https://in.bookmyshow.com/x" } };
+
+    await sendNotification(first, [match]);
+    await sendNotification(second, [match]);
+
+    expect(bmsClient.getSeatLayout).toHaveBeenCalledTimes(1);
+    const notifications = await AlertNotification.find({ alert_id: { $in: [first._id, second._id] } }).lean();
+    expect(notifications.map((notification) => notification.payload.seat_layout[0].totalCount)).toEqual([1, 1]);
+    bmsClient.getSeatLayout.mockReset();
+  });
+
+  test("a BookMyShow seat map that cannot be fetched still sends the alert, without a map", async () => {
+    await createTestUser();
+    const alert = await createTestAlert();
+    bmsClient.getSeatLayout.mockRejectedValueOnce(new Error("BookMyShow HTTP 500 for seat layout"));
+    const bmsSession = { ...MOCK_SESSION, source: "bookmyshow", bookingUrl: "https://in.bookmyshow.com/x" };
+
+    await sendNotification(alert, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: bmsSession }]);
+
+    const notification = await AlertNotification.findOne({ alert_id: alert._id });
+    expect(notification.status).toBe("sent");
+    expect(notification.payload.seat_layout).toEqual([]);
+  });
+
+  test("once a BookMyShow seat map fails, even by timing out, no more are asked for half an hour", async () => {
+    await createTestUser();
+    const first = await createTestAlert();
+    const second = await createTestAlert({ movie: { id: 102, name: "Test Movie" } });
+    const third = await createTestAlert({ movie: { id: 103, name: "Test Movie" } });
+    bmsClient.getSeatLayout.mockReset();
+    bmsClient.getSeatLayout.mockRejectedValueOnce(new Error("BookMyShow did not answer /doTrans.aspx within 30 s"));
+    bmsClient.getSeatLayout.mockResolvedValue({ soldOut: false, areas: [], rows: [] });
+    const bmsSession = { ...MOCK_SESSION, source: "bookmyshow", bookingUrl: "https://in.bookmyshow.com/x" };
+    const now = Date.now() + 60 * 60 * 1000;
+    const clock = jest.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await sendNotification(first, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: { ...bmsSession, sessionId: "901" } }]);
+      await sendNotification(second, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: { ...bmsSession, sessionId: "902" } }]);
+      expect(bmsClient.getSeatLayout).toHaveBeenCalledTimes(1);
+
+      clock.mockReturnValue(now + 31 * 60 * 1000);
+      await sendNotification(third, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: { ...bmsSession, sessionId: "903" } }]);
+      expect(bmsClient.getSeatLayout).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+      bmsClient.getSeatLayout.mockReset();
+    }
+  });
+
+  test("a seat map refused locally for lack of room does not stop later seat maps", async () => {
+    await createTestUser();
+    const first = await createTestAlert();
+    const second = await createTestAlert({ movie: { id: 104, name: "Test Movie" } });
+    const { BmsRateLimitError } = jest.requireActual("../../clients/bmsClient");
+    bmsClient.getSeatLayout.mockReset();
+    bmsClient.getSeatLayout.mockRejectedValueOnce(new BmsRateLimitError("BookMyShow rate limited the client: /doTrans.aspx is resting or at its request limit"));
+    bmsClient.getSeatLayout.mockResolvedValue({ soldOut: false, areas: [], rows: [] });
+    const bmsSession = { ...MOCK_SESSION, source: "bookmyshow", bookingUrl: "https://in.bookmyshow.com/x" };
+    const clock = jest.spyOn(Date, "now").mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+    try {
+      await sendNotification(first, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: { ...bmsSession, sessionId: "911" } }]);
+      await sendNotification(second, [{ cinema: { ...MOCK_CINEMA, venueCode: "PRHN" }, session: { ...bmsSession, sessionId: "912" } }]);
+      expect(bmsClient.getSeatLayout).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+      bmsClient.getSeatLayout.mockReset();
+    }
   });
 
   describe("checkCityLink", () => {

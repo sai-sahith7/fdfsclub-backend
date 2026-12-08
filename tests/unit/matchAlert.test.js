@@ -235,6 +235,27 @@ describe("matchAlert", () => {
 
       expect(matchAlert(alert, cinemas)).not.toEqual([]);
     });
+
+    test("a BookMyShow format name matches the same format picked under its District name", () => {
+      const alert = makeAlert({ filters: { formats: ["MS INFINITY VISION 4DX-3D"] } });
+      const cinemas = [makeCinema({ sessions: [makeSession({ screenFormat: "MS - Inf Vsn 4DX 3D" })] })];
+
+      expect(matchAlert(alert, cinemas)).toHaveLength(1);
+    });
+
+    test("a District format without a dimension matches BookMyShow's 2D name for it", () => {
+      const alert = makeAlert({ filters: { formats: ["MS INFINITY VISION", "4DX-2D"] } });
+      const cinemas = [makeCinema({ sessions: [makeSession({ screenFormat: "MS InfVsn 2D", sessionId: "a" }), makeSession({ screenFormat: "4DX", sessionId: "b" })] })];
+
+      expect(matchAlert(alert, cinemas).map((match) => match.session.sessionId)).toEqual(["a", "b"]);
+    });
+
+    test("names that only look alike do not match: 3D is not 2D and a premium screen is not a plain one", () => {
+      const alert = makeAlert({ filters: { formats: ["MS INFINITY VISION 3D", "IMAX 2D"] } });
+      const cinemas = [makeCinema({ sessions: [makeSession({ screenFormat: "MS InfVsn 2D" }), makeSession({ screenFormat: "3D" }), makeSession({ screenFormat: "IMAX 3D" })] })];
+
+      expect(matchAlert(alert, cinemas)).toEqual([]);
+    });
   });
 
   describe("language filter", () => {

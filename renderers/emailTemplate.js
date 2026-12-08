@@ -81,12 +81,12 @@ function generateSeatMapHTML(seatLayout, firstMatch) {
           <tr>
             <td>
               <span style="font-family: ${FONT_FAMILY}; font-size: 14px; font-weight: 600;
-                           color: ${COLOR_PALETTE.textPrimary};">${escapeHtml(firstMatch.venue)}</span>
+                           color: ${COLOR_PALETTE.textPrimary};">${escapeHtml(firstMatch.venue)}</span>${firstMatch.screen ? `
               <span style="font-family: ${FONT_FAMILY}; font-size: 13px; color: ${COLOR_PALETTE.textMuted};
                            padding: 0 5px;">&bull;</span>
               <span style="font-family: ${FONT_FAMILY}; font-size: 13px; color: ${COLOR_PALETTE.textTertiary};">
                 ${escapeHtml(firstMatch.screen)}
-              </span>
+              </span>` : ''}
             </td>
           </tr>
           <tr>
@@ -120,6 +120,10 @@ ${headerHtml}
             </td>
           </tr>
         </table>`;
+
+  const widestRow = Math.max(1, ...seatLayout.flatMap((area) => Object.values(area.rows || {}).map((seats) => seats.length)));
+  const seatSize = Math.max(4, Math.min(12, Math.floor(466 / widestRow) - 5));
+  const seatClass = seatSize >= 10 ? 'seat-cell' : 'seat-cell-small';
 
   for (const area of seatLayout) {
     const rows = area.rows || {};
@@ -179,9 +183,9 @@ ${headerHtml}
         const backgroundColor = isAvailable ? COLOR_PALETTE.available : COLOR_PALETTE.booked;
         const borderColor     = isAvailable ? COLOR_PALETTE.availBorder : COLOR_PALETTE.bookedBorder;
         html += `
-                  <td class="seat-cell"
+                  <td class="${seatClass}"
                       title="Seat ${escapeHtml(seat.displayNumber)}"
-                      style="width: 12px; height: 12px; background-color: ${backgroundColor};
+                      style="width: ${seatSize}px; height: ${seatSize}px; background-color: ${backgroundColor};
                              border: 1px solid ${borderColor}; border-radius: 2px;
                              font-size: 0; line-height: 0;">&nbsp;</td>`;
       }
@@ -295,12 +299,12 @@ exports.renderAlertEmail = (data) => {
                     <tr>
                       <td>
                         <span class="show-time" style="font-family: ${FONT_FAMILY}; font-size: 14px; font-weight: 600;
-                                     color: ${COLOR_PALETTE.textPrimary};">${escapeHtml(showtime)}</span>
+                                     color: ${COLOR_PALETTE.textPrimary};">${escapeHtml(showtime)}</span>${match.screen ? `
                         <span style="font-family: ${FONT_FAMILY}; font-size: 13px; color: ${COLOR_PALETTE.textDim};
                                      padding: 0 4px;">&bull;</span>
                         <span style="font-family: ${FONT_FAMILY}; font-size: 13px; color: ${COLOR_PALETTE.textTertiary};">
                           ${escapeHtml(match.screen)}
-                        </span>
+                        </span>` : ''}
                       </td>
                       <td align="right">
                         ${match.seats_available == null ? '' : `<span style="font-family: ${FONT_FAMILY}; font-size: 12px; font-weight: 700;

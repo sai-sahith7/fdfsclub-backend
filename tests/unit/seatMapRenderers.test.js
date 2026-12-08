@@ -177,3 +177,65 @@ describe("renderTelegramCaption", () => {
     expect(caption).toContain("[Book on District]");
   });
 });
+
+describe("matches whose screen is not known", () => {
+  const BMS_URL = "https://in.bookmyshow.com/cinemas/hyderabad/prasads-multiplex-hyderabad/buytickets/PRHN/20260928";
+  const bmsMatch = {
+    venue: "Prasads Multiplex: Hyderabad", showtime: "2026-09-28T13:35", screen: "SCREEN 6", screen_format: "2D",
+    language: "Telugu", seats_available: null, price: 390, source: "bookmyshow", booking_url: BMS_URL,
+  };
+  const unnamed = { ...bmsMatch, screen: "" };
+  const seatLayout = [{ areaName: "GOLD", areaCode: "0001", rows: { A: [{ row: "A", seatNumber: "1", displayNumber: "1", status: "0" }] }, availableCount: 1, totalCount: 1 }];
+
+  test("the email leaves out the empty screen and its separator", () => {
+    const html = renderAlertEmail({ movie: "The Paradise", matches: [unnamed], seat_layout: seatLayout, booking_url: BMS_URL });
+    const named = renderAlertEmail({ movie: "The Paradise", matches: [bmsMatch], seat_layout: seatLayout, booking_url: BMS_URL });
+    expect((named.match(/&bull;/g) || []).length - (html.match(/&bull;/g) || []).length).toBe(2);
+    expect(named).toContain("SCREEN 6");
+  });
+
+  test("the Telegram seat map leaves out the empty screen and its separator", () => {
+    const count = (payload) => (renderSatoriSeatMap(payload).match(/•/g) || []).length;
+    expect(count({ movie: "The Paradise", matches: [bmsMatch], seat_layout: seatLayout }) - count({ movie: "The Paradise", matches: [unnamed], seat_layout: seatLayout })).toBe(1);
+  });
+});
+
+describe("seat maps with wide rows", () => {
+  const layoutWith = (seatsPerRow) => [{
+    areaName: "GOLD", areaCode: "1", availableCount: seatsPerRow, totalCount: seatsPerRow,
+    rows: { A: Array.from({ length: seatsPerRow }, (_, i) => ({ row: "A", seatNumber: String(i + 1), displayNumber: String(i + 1), status: "0" })) },
+  }];
+  const payload = (seatsPerRow) => ({ movie: "The Paradise", matches: [{ venue: "Hall", showtime: "2026-09-28T13:35", screen: "", screen_format: "2D", language: "Telugu" }], seat_layout: layoutWith(seatsPerRow) });
+
+  test("rows that fit keep the usual seat size", () => {
+    expect(renderSatoriSeatMap(payload(24))).toContain("width: 14px; height: 14px;");
+    expect(generateSeatMapHTML(layoutWith(27), null)).toContain("width: 12px; height: 12px;");
+  });
+
+  test("seats shrink so the widest row still fits the Telegram image and the email card", () => {
+    const telegram = renderSatoriSeatMap(payload(32));
+    const size = Number(telegram.match(/width: (\d+)px; height: \1px;/)[1]);
+    const gap = Number(telegram.match(/flex-direction: row; gap: (\d+)px;/)[1]);
+    expect(32 * (size + 2 + gap)).toBeLessThanOrEqual(496);
+
+    const email = generateSeatMapHTML(layoutWith(32), null);
+    const emailSize = Number(email.match(/width: (\d+)px; height: \1px; background-color/)[1]);
+    expect(32 * (emailSize + 5)).toBeLessThanOrEqual(466);
+  });
+
+  test("even very wide halls fit the Telegram image", () => {
+    for (const seats of [72, 80, 99]) {
+      const telegram = renderSatoriSeatMap(payload(seats));
+      const size = Number(telegram.match(/width: (\d+)px; height: \1px;/)[1]);
+      const gap = Number(telegram.match(/flex-direction: row; gap: (\d+)px;/)[1]);
+      expect(seats * (size + 2 + gap) - gap).toBeLessThanOrEqual(496);
+    }
+  });
+
+  test("on phones, seats shrunk for a wide hall are not enlarged again by the mobile style", () => {
+    expect(generateSeatMapHTML(layoutWith(24), null)).toContain('class="seat-cell"');
+    const wide = generateSeatMapHTML(layoutWith(40), null);
+    expect(wide).toContain('class="seat-cell-small"');
+    expect(wide).not.toContain('class="seat-cell"');
+  });
+});

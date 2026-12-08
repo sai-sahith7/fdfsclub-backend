@@ -29,7 +29,7 @@ The example values are for local development. They use port 8000 because macOS k
 | `MAIL_PROVIDERS`, `MAIL_FROM`, `MAIL_<NAME>_HOST`, `_PORT`, `_USER`, `_PASS`, `_DAILY_LIMIT`, `_MONTHLY_LIMIT` | Mail providers in priority order with their free-tier limits, kept in `.env.mail` (see `.env.mail.example`). When set, they replace the `SMTP_*` settings. Counts per provider and UTC day/month live in Redis and are rebuilt from sent notifications if lost |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` | Telegram bot and its webhook check |
 | `WORKER_ROLE` | `all`, `district` or `bookmyshow`: which jobs this worker runs |
-| `BMS_PROXY_URL`, `BMS_MIN_INTERVAL_MS`, `BMS_SCAN_BUDGET`, `BMS_DAILY_REQUEST_CAP` | BookMyShow scanning: optional proxy and request limits |
+| `BMS_PROXY_URL`, `BMS_MIN_INTERVAL_MS`, `BMS_SCAN_BUDGET`, `BMS_DAILY_REQUEST_CAP`, `BMS_ENDPOINT_LIMIT` | BookMyShow scanning: optional proxy and request limits |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Shared rate-limit counts. Without them each instance counts on its own |
 | `LOG_LEVEL` | `debug` for extra logging |
 

@@ -1,3 +1,5 @@
+const { formatMatches } = require("../utils/screenFormat");
+
 function matchAlert(alert, cinemas) {
   const filters = alert.filters || {};
   const matches = [];
@@ -12,12 +14,8 @@ function matchAlert(alert, cinemas) {
     }
 
     for (const session of cinema.sessions || []) {
-      if (filters.formats && filters.formats.length > 0) {
-        const sessionFormat = (session.screenFormat || "").toLowerCase();
-        const matchesFormat = filters.formats.some(
-          (f) => f.toLowerCase() === sessionFormat
-        );
-        if (!matchesFormat) continue;
+      if (filters.formats && filters.formats.length > 0 && !formatMatches(filters.formats, session.screenFormat)) {
+        continue;
       }
 
       if (filters.languages && filters.languages.length > 0) {

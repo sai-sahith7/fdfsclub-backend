@@ -197,7 +197,7 @@ describe("byMovieView", () => {
 
   test("a fresh answer not listing the theatre settles it with no sessions", () => {
     availability.recordEvent("HYD", "theparadise", "ET1", "20261205", answer(["AAAA"]), NOW);
-    expect(view()).toEqual({ missing: [], at: NOW, event: null });
+    expect(view()).toEqual({ missing: [], at: NOW, event: null, found: null });
   });
 
   test("a listed theatre whose variant format is unknown cannot be answered", () => {
@@ -269,5 +269,96 @@ describe("byMovieView never leaves out a variant it knows of", () => {
     availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } }] }] }, NOW);
     availability.recordEvent("HYD", "theparadise", "ET1", "20261205", { ...answer(["PRHN"]), shows: null }, NOW);
     expect(view()).toBeNull();
+  });
+});
+
+describe("learning variants from by-movie answers", () => {
+  const NOW = 1_900_000_000_000;
+  const DATE = "20261205";
+  const show = (id) => ({ SessionId: id, ShowDateCode: DATE, ShowDateTime: `${DATE}1900`, CutOffDateTime: `${DATE}1845`, AvailStatus: "3", ScreenName: "", Categories: [] });
+  const VARIANTS = [
+    { eventCode: "ET1", language: "English", format: "2D" },
+    { eventCode: "ET2", language: "English", format: "IMAX 3D" },
+    { eventCode: "ET3", language: "Telugu", format: "2D" },
+  ];
+  const answer = (venues, { variants = VARIANTS, unreadable = [] } = {}) => ({
+    noShows: false, date: DATE, dates: [{ code: DATE, open: true }], venues, variants, title: "The Paradise", unreadable,
+    shows: Object.fromEntries(venues.filter((venue) => !unreadable.includes(venue)).map((venue) => [venue, [show(`${venue}-1`)]])),
+  });
+  const ask = (overrides = {}) =>
+    availability.evaluate({ region: "HYD", movieName: "The Paradise", venueCode: "PRHN", date: DATE, now: NOW, ...overrides });
+  const view = (overrides = {}) =>
+    availability.byMovieView({ region: "HYD", movieName: "The Paradise", venueCode: "PRHN", date: DATE, now: NOW, ...overrides });
+
+  beforeEach(() => availability.reset());
+
+  test("a variant's language and format come from the answer's format list, so no theatre fetch is needed to learn them", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["PRHN"]), NOW);
+    const result = view({ languages: ["English"] });
+    expect(result.found.variants.find((variant) => variant.child.EventCode === "ET1").child).toEqual({ EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" });
+  });
+
+  test("variants in a language the alert does not want are not asked about", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["AAAA"]), NOW);
+    const result = ask({ languages: ["English"], now: NOW + EVENT_MAX_AGE_MS / 2 });
+    expect([...result.needs, ...result.basis.map((entry) => entry.code)]).not.toContain("ET3");
+  });
+
+  test("variants in a format the alert does not want are not asked about once a theatre has named the formats", () => {
+    const variants = [...VARIANTS, { eventCode: "ET4", language: "English", format: "MS - Inf Vsn 4DX 3D" }];
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["AAAA"], { variants }), NOW);
+    expect(ask({ languages: ["English"], formats: ["MS INFINITY VISION 4DX-3D"] }).needs).toEqual(["ET2", "ET4"]);
+
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [
+      { child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } },
+      { child: { EventCode: "ET2", EventLanguage: "English", EventDimension: "3D" } },
+    ] }] }, NOW);
+    expect(ask({ languages: ["English"], formats: ["MS INFINITY VISION 4DX-3D"] }).needs).toEqual(["ET4"]);
+
+    availability.recordEvent("HYD", "theparadise", "ET4", DATE, answer(["AAAA"], { variants }), NOW + 1000);
+    const settled = ask({ languages: ["English"], formats: ["MS INFINITY VISION 4DX-3D"], now: NOW + 2000 });
+    expect(settled).toMatchObject({ state: CLOSED, needs: [] });
+    expect(settled.basis.map((entry) => entry.code)).toEqual(["ET4"]);
+  });
+
+  test("a format named only in the by-movie format list never rules a variant out, since a theatre may name it differently", () => {
+    const variants = [...VARIANTS, { eventCode: "ET4", language: "English", format: "HDR By Barco" }];
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["AAAA"], { variants }), NOW);
+    expect(ask({ languages: ["English"], formats: ["2D"] }).needs).toEqual(expect.arrayContaining(["ET4"]));
+  });
+
+  test("while no wanted variant has shows, one other variant is kept fresh to spot new variants, not all of them", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["AAAA"]), NOW);
+    availability.recordEvent("HYD", "theparadise", "ET2", DATE, answer(["AAAA"]), NOW + 1000);
+    availability.recordEvent("HYD", "theparadise", "ET3", DATE, { noShows: true, date: null, dates: [], venues: [], variants: [], title: null }, NOW + 2000);
+    const result = ask({ languages: ["Telugu"], now: NOW + 3000 });
+    expect(result).toMatchObject({ state: CLOSED, reason: "no shows in the region yet" });
+    expect(result.basis.map((entry) => entry.code).sort()).toEqual(["ET2", "ET3"]);
+  });
+
+  test("a variant whose format is not known yet is still asked about", () => {
+    availability.learnCode("The Paradise", "ET9", NOW);
+    expect(ask({ formats: ["IMAX 3D"] }).needs).toContain("ET9");
+  });
+
+  test("a format learnt from a theatre is not replaced by the by-movie format list", () => {
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D SCREEN 6" } }] }] }, NOW);
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["PRHN"]), NOW);
+    expect(view({ languages: ["English"], formats: [] }).found.variants.find((variant) => variant.child.EventCode === "ET1").child.EventDimension).toBe("2D SCREEN 6");
+  });
+
+  test("a theatre whose shows could not be read is left to a direct fetch, while the others are answered", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["PRHN", "AAAA"], { variants: [], unreadable: ["PRHN"] }), NOW);
+    availability.learnFromVenue({ events: [{ title: "The Paradise", variants: [{ child: { EventCode: "ET1", EventLanguage: "English", EventDimension: "2D" } }] }] }, NOW);
+    expect(view()).toBeNull();
+    expect(view({ venueCode: "AAAA" }).event.variants[0].shows).toEqual([show("AAAA-1")]);
+  });
+
+  test("shows found in one fresh variant are offered even while another variant still needs asking", () => {
+    availability.recordEvent("HYD", "theparadise", "ET1", DATE, answer(["PRHN"]), NOW);
+    const result = view({ languages: ["English"], now: NOW + 1, newerThan: 0 });
+    expect(result.missing).toEqual(["ET2"]);
+    expect(result.event).toBeNull();
+    expect(result.found.variants.map((variant) => variant.child.EventCode)).toEqual(["ET1"]);
   });
 });

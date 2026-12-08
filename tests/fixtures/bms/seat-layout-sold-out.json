@@ -1,0 +1,9 @@
+{
+ "BookMyShow": {
+  "blnSuccess": "false",
+  "intException": "3306",
+  "strException": "It seems seats are sold out hence we can't proceed further. Please check another show. (#159)",
+  "intExceptionEx": "159",
+  "strData": ""
+ }
+}

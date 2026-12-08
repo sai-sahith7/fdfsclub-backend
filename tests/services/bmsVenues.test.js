@@ -126,6 +126,25 @@ describe("syncBmsVenuesForCity", () => {
     expect(bms.getCityMovies).toHaveBeenCalledWith("hyderabad", "HYD");
   });
 
+  test("waits while BookMyShow has little room left, keeping half of it for scans", async () => {
+    const city = await seed();
+    let room = 5;
+    const sleeps = [];
+    const bms = client({ headroom: jest.fn(() => room) });
+    const result = await syncBmsVenuesForCity(city, { client: bms, dateCode: "20260928", sleep: async (ms) => { sleeps.push(ms); room = 40; } });
+    expect(sleeps.length).toBe(1);
+    expect(result).toMatchObject({ success: true, venues: 1 });
+  });
+
+  test("a rate limit part way through keeps what was stored, but the city is not marked synced so it is finished later", async () => {
+    const city = await seed();
+    const { BmsRateLimitError } = require("../../clients/bmsClient");
+    const bms = client({ getVenueShowtimes: jest.fn().mockRejectedValue(new BmsRateLimitError("BookMyShow rate limited the client")) });
+    const result = await syncBmsVenuesForCity(city, { client: bms, dateCode: "20260928" });
+    expect(result).toMatchObject({ success: false, error: expect.stringMatching(/rate limited/) });
+    expect((await City.findById(12)).last_bms_sync_at).toBeFalsy();
+  });
+
   test("a block stops the sync without storing anything", async () => {
     const city = await seed();
     const bms = client({ getVenuesForEvent: jest.fn().mockRejectedValue(new BmsBlockedError("denied")) });

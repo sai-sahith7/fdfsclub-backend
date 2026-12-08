@@ -2,12 +2,15 @@ const Alert = require("../models/Alert");
 const City = require("../models/City");
 const Venue = require("../models/Venue");
 const bmsClient = require("../clients/bmsClient");
-const { BmsBlockedError } = require("../clients/bmsClient");
+const { BmsBlockedError, BmsRateLimitError, ENDPOINT_LIMIT } = require("../clients/bmsClient");
 const { slugify } = require("../utils/districtLink");
 const logger = require("../utils/logger");
 
 const TAG = "BmsVenues";
 const MAX_MOVIES_PER_CITY = 40;
+const ROOM_KEPT_FOR_SCANS = Math.floor(ENDPOINT_LIMIT / 2);
+const ROOM_WAIT_MS = 30 * 1000;
+const ROOM_MAX_WAIT_MS = 30 * 60 * 1000;
 const SAME_SITE_METERS = 200;
 const SAME_BUILDING_METERS = 60;
 
@@ -136,7 +139,17 @@ async function reconcileBmsVenues(city) {
   return { retired };
 }
 
-async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDateCode(1) } = {}) {
+async function waitForRoom(client, kind, sleep) {
+  if (typeof client.headroom !== "function") return;
+  for (let waited = 0; client.headroom(kind) <= ROOM_KEPT_FOR_SCANS; waited += ROOM_WAIT_MS) {
+    if (waited >= ROOM_MAX_WAIT_MS) throw new BmsRateLimitError(`BookMyShow rate limited the client: no room for ${kind} requests`);
+    await sleep(ROOM_WAIT_MS);
+  }
+}
+
+const stopsSync = (error) => error instanceof BmsBlockedError || error instanceof BmsRateLimitError;
+
+async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDateCode(1), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   let region;
   try {
     region = await resolveBmsRegion(city, client);
@@ -151,11 +164,12 @@ async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDa
     const movies = (await client.getCityMovies(region.slug, region.code)).slice(0, MAX_MOVIES_PER_CITY);
     for (const movie of movies) {
       try {
+        await waitForRoom(client, "byMovie", sleep);
         for (const venue of await client.getVenuesForEvent(movie.eventCode, region.code, dateCode)) {
           found.set(venue.code, venue);
         }
       } catch (error) {
-        if (error instanceof BmsBlockedError) throw error;
+        if (stopsSync(error)) throw error;
         logger.warn(TAG, `${city.name}: no BookMyShow venues for ${movie.eventCode}`, error.message);
       }
     }
@@ -172,6 +186,7 @@ async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDa
   const words = cityWords(city);
   let added = 0;
   let common = 0;
+  let stoppedBy = null;
 
   for (const [code, listed] of found) {
     if (known.has(code)) continue;
@@ -182,9 +197,13 @@ async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDa
 
     let details;
     try {
+      await waitForRoom(client, "venue", sleep);
       ({ venue: details } = await client.getVenueShowtimes(code, region.code, dateCode));
     } catch (error) {
-      if (error instanceof BmsBlockedError) break;
+      if (stopsSync(error)) {
+        stoppedBy = error.message;
+        break;
+      }
       logger.warn(TAG, `${city.name}: could not load BookMyShow venue ${code}`, error.message);
       continue;
     }
@@ -220,6 +239,10 @@ async function syncBmsVenuesForCity(city, { client = bmsClient, dateCode = istDa
   }
 
   const { retired } = await reconcileBmsVenues(city);
+  if (stoppedBy) {
+    logger.warn(TAG, `${city.name}: stopped after ${added} BookMyShow-only venues, will finish on a later run`, stoppedBy);
+    return { success: false, error: stoppedBy, seen: found.size, common, venues: added, retired };
+  }
   await City.updateOne({ _id: city._id }, { $set: { last_bms_sync_at: new Date() } });
   logger.info(TAG, `${city.name}: ${found.size} BookMyShow venues seen, ${common} also on District, ${added} BookMyShow-only added, ${retired} retired`);
   return { success: true, seen: found.size, common, venues: added, retired };
