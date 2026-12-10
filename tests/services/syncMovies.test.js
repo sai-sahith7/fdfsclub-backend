@@ -144,6 +144,51 @@ describe("syncMoviesForCity", () => {
   });
 });
 
+describe("syncMoviesForCity: locked release dates", () => {
+  const listing = (contentId, releaseDate, language = "English") => ({
+    contentId, name: `Movie ${contentId}`, posterUrl: null, censor: "UA", duration: 150,
+    genres: [], allScreenFormats: ["2D"], bookingStatus: "COMING_SOON", releaseDate,
+    languageGroups: [{ language, fmtGrpId: `f${contentId}`, totalSessions: 1, screenFormats: [] }],
+  });
+
+  test("a locked movie keeps its release date while other fields still sync", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    await Movie.create({ contentId: 100, name: "Old Name", release_date: "2026-12-16", release_date_locked: true });
+    districtClient.getGroupedMovies.mockResolvedValue([listing(100, "2026-12-18")]);
+
+    await syncMoviesForCity(city);
+
+    const movie = await Movie.findOne({ contentId: 100 }).lean();
+    expect(movie.release_date).toBe("2026-12-16");
+    expect(movie.release_date_locked).toBe(true);
+    expect(movie.name).toBe("Movie 100");
+    expect(movie.booking_status).toBe("COMING_SOON");
+  });
+
+  test("a locked movie listed twice in one response keeps its release date", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    await Movie.create({ contentId: 100, name: "Movie 100", release_date: "2026-12-16", release_date_locked: true });
+    districtClient.getGroupedMovies.mockResolvedValue([listing(100, "2026-12-18"), listing(100, "2026-12-18", "Hindi")]);
+
+    await syncMoviesForCity(city);
+
+    expect((await Movie.findOne({ contentId: 100 }).lean()).release_date).toBe("2026-12-16");
+  });
+
+  test("an unlocked movie takes the listed release date", async () => {
+    const city = await City.create({ _id: 1, name: "Bengaluru", slug: "bengaluru" });
+    await Movie.create({ contentId: 100, name: "Movie 100", release_date: "2026-12-16" });
+    await Movie.create({ contentId: 200, name: "Movie 200", release_date: "2026-12-16", release_date_locked: false });
+    districtClient.getGroupedMovies.mockResolvedValue([listing(100, "2026-12-18"), listing(200, "2026-12-18"), listing(300, "2026-12-20")]);
+
+    await syncMoviesForCity(city);
+
+    const dates = Object.fromEntries((await Movie.find({}).lean()).map((movie) => [movie.contentId, movie.release_date]));
+    expect(dates).toEqual({ 100: "2026-12-18", 200: "2026-12-18", 300: "2026-12-20" });
+    expect((await Movie.findOne({ contentId: 300 }).lean()).release_date_locked).toBe(false);
+  });
+});
+
 describe("syncMovies (all cities)", () => {
   test("iterates all active cities", async () => {
     await City.create({ _id: 1, name: "Active", slug: "active", is_active: true });

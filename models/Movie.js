@@ -9,6 +9,7 @@ const movieSchema = new mongoose.Schema(
     censor: { type: String, default: null },
     frmtids: [{ type: String }],
     release_date: { type: String, default: null },
+    release_date_locked: { type: Boolean, default: false },
     booking_status: { type: String, default: null },
     extras: {
       genres: [{ type: String }],

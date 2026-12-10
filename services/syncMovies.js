@@ -71,7 +71,7 @@ async function syncMoviesForCity(city) {
   try {
     const contentIds = [...new Set(movies.map((gm) => Number(gm.contentId)))];
     const rows = await Movie.find({ contentId: { $in: contentIds } })
-      .select("contentId frmtids extras.language_variants extras.screen_formats language_format_map")
+      .select("contentId frmtids extras.language_variants extras.screen_formats language_format_map release_date_locked")
       .lean();
     existingById = new Map(rows.map((row) => [row.contentId, row]));
   } catch (error) {
@@ -121,6 +121,7 @@ async function syncMoviesForCity(city) {
     const existing = existingById.get(key);
     const merged = {
       contentId: key,
+      release_date_locked: Boolean(existing?.release_date_locked),
       frmtids: [...new Set([...(existing?.frmtids || []), ...allFrmtids])],
       extras: {
         language_variants: dedupeIgnoreCase([...(existing?.extras?.language_variants || []), ...languages]),
@@ -140,7 +141,7 @@ async function syncMoviesForCity(city) {
             runtime_minutes: gm.duration || null,
             censor: gm.censor || null,
             frmtids: merged.frmtids,
-            release_date: gm.releaseDate || null,
+            ...(merged.release_date_locked ? {} : { release_date: gm.releaseDate || null }),
             booking_status: gm.bookingStatus || null,
             "extras.genres": gm.genres || [],
             "extras.language_variants": merged.extras.language_variants,
